@@ -28,12 +28,12 @@ GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 
 def load_api_key(env_path: Path | None = None) -> str:
-    """Load GEMINI_API_KEY from environment or local .env file."""
-    key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if key:
-        return key
-
-    candidates = [env_path] if env_path is not None else [Path.cwd() / ".env", Path(__file__).resolve().parents[3] / ".env"]
+    """Load GEMINI_API_KEY, preferring local .env in the project over shell environment."""
+    candidates = (
+        [env_path]
+        if env_path is not None
+        else [Path.cwd() / ".env", Path(__file__).resolve().parents[3] / ".env"]
+    )
     for path in candidates:
         if path is not None and path.is_file():
             for raw_line in path.read_text(encoding="utf-8").splitlines():
@@ -45,8 +45,13 @@ def load_api_key(env_path: Path | None = None) -> str:
                     val = v.strip().strip('"').strip("'")
                     if val:
                         return val
+
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if key:
+        return key
+
     raise RuntimeError(
-        "GEMINI_API_KEY not found in environment or .env file. "
+        "GEMINI_API_KEY not found in .env file or environment. "
         "Set GEMINI_API_KEY before running real Gemini agent evaluations."
     )
 
