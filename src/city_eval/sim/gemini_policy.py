@@ -27,9 +27,7 @@ DEFAULT_MODEL = "gemini-3.5-flash-lite"
 AVAILABLE_MODELS: tuple[str, ...] = (
     "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
-    "gemini-3.6-flash",
-    "gemini-3.7-flash",
-    "gemini-3.8-flash",
+    "gemini-flash-lite-latest",
     "gemini-4-hydrogen",
 )
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -94,10 +92,9 @@ SYSTEM_INSTRUCTION = (
     "You are an autonomous agent situated in a grounded real-life natural outdoor environment "
     "(grass, open fields, water streams, shorelines, trees, berry bushes, boulders, dirt paths). "
     "There are no buildings or fantasy items. "
-    "On each tick you receive your current state, `affordances` (whether you can immediately drink_water, "
-    "gather_berries, or eat_berries), `nearest_visible` water/berry_bush coordinates, `adjacent` tiles, and recent outcomes. "
-    "Drink water when hydration drops below 70 and can_drink_water is true, gather berries whenever can_gather_berries is true, "
-    "and eat berries when energy drops below 75 and can_eat_berries is true. "
+    "On each tick you receive your current state, local observations, available interactions (`affordances`), and your goal. "
+    "Moving, resting, drinking water, and gathering or eating berries are simply available capabilities you may use when relevant—"
+    "follow your own goal and judgment rather than prioritizing any single action by default. "
     "Choose exactly one action from valid_actions and respond strictly as JSON with keys `reasoning` (1 concise sentence) and `action`."
 )
 
@@ -133,14 +130,13 @@ class GeminiPolicy:
             self.model = models[0]
         return self.model
 
-    def decide(
+    def _build_request(
         self,
+        model_name: str,
         observation: dict[str, Any],
         *,
-        on_retry: Any | None = None,
-    ) -> PolicyDecision:
-        """Query the live Gemini model for the next action. Never fabricates fallback decisions."""
-        model_name = self.model
+        include_thinking: bool,
+    ) -> urllib.request.Request:
         url = f"{GEMINI_API_BASE}/{model_name}:generateContent"
         gen_cfg: dict[str, Any] = {
             "temperature": self.temperature,
@@ -157,7 +153,7 @@ class GeminiPolicy:
                 "required": ["reasoning", "action"],
             },
         }
-        if self.thinking_level:
+        if include_thinking and self.thinking_level:
             gen_cfg["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
 
         body = {
@@ -170,8 +166,7 @@ class GeminiPolicy:
             ],
             "generationConfig": gen_cfg,
         }
-
-        req = urllib.request.Request(
+        return urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),
             headers={
@@ -181,13 +176,28 @@ class GeminiPolicy:
             method="POST",
         )
 
+    def decide(
+        self,
+        observation: dict[str, Any],
+        *,
+        on_retry: Any | None = None,
+        interrupt_event: Any | None = None,
+    ) -> PolicyDecision:
+        """Query the live Gemini model for the next action. Never fabricates fallback decisions."""
         t0 = time.perf_counter()
         raw_payload: dict[str, Any] | None = None
         last_err: Exception | None = None
         ssl_ctx = _build_ssl_context()
         max_attempts = 6
+        include_thinking = True
+        model_name = self.model
 
         for attempt in range(max_attempts):
+            if interrupt_event is not None and interrupt_event.is_set():
+                interrupt_event.clear()
+                include_thinking = True
+            model_name = self.model
+            req = self._build_request(model_name, observation, include_thinking=include_thinking)
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout_s, context=ssl_ctx) as resp:
                     raw_payload = json.loads(resp.read().decode("utf-8"))
@@ -201,17 +211,25 @@ class GeminiPolicy:
                         msg = " ".join(str(err_obj["error"].get("message", msg)).split())
                 except Exception:  # noqa: BLE001
                     pass
-                last_err = RuntimeError(f"Gemini API HTTP {exc.code}: {msg}")
+                if exc.code == 400 and include_thinking and "thinking" in msg.lower():
+                    include_thinking = False
+                    continue
+                last_err = RuntimeError(f"Gemini API HTTP {exc.code} ({model_name}): {msg}")
                 if exc.code in (429, 500, 503) and attempt < max_attempts - 1:
-                    delay = min(12.0, 1.5 * (2**attempt)) + (0.25 * (attempt + 1))
+                    delay = min(10.0, 1.5 * (2**attempt)) + (0.25 * (attempt + 1))
                     if on_retry is not None:
                         on_retry(attempt + 1, max_attempts, exc.code, delay)
-                    time.sleep(delay)
+                    if interrupt_event is not None:
+                        if interrupt_event.wait(delay):
+                            interrupt_event.clear()
+                            include_thinking = True
+                    else:
+                        time.sleep(delay)
                     continue
                 raise last_err from exc
             except urllib.error.URLError as exc:
                 elapsed = (time.perf_counter() - t0) * 1000.0
-                raise RuntimeError(f"Gemini API network error after {elapsed:.0f}ms: {exc.reason}") from exc
+                raise RuntimeError(f"Gemini API network error ({model_name}) after {elapsed:.0f}ms: {exc.reason}") from exc
 
         if raw_payload is None:
             raise last_err or RuntimeError("Gemini API returned no payload.")

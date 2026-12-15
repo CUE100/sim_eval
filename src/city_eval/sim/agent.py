@@ -46,8 +46,8 @@ class AgentState:
     x: int
     y: int
     goal: str
-    energy: float = 58.0
-    hydration: float = 52.0
+    energy: float = 80.0
+    hydration: float = 80.0
     berries: int = 0
     vision_radius: int = 7
     recent_events: list[str] = field(default_factory=list)
@@ -256,8 +256,8 @@ class SimulationEngine:
     def step(self, action_name: str) -> StepResult:
         """Apply one action deterministically and advance the world tick."""
         self.world.tick += 1
-        self.agent.hydration = max(0.0, self.agent.hydration - 2.5)
-        self.agent.energy = max(0.0, self.agent.energy - 1.0)
+        self.agent.hydration = max(0.0, self.agent.hydration - 0.8)
+        self.agent.energy = max(0.0, self.agent.energy - 0.4)
 
         try:
             action = ActionType(action_name)
@@ -285,7 +285,7 @@ class SimulationEngine:
                     cost = target.move_cost or 1.0
                     self.agent.x = nx
                     self.agent.y = ny
-                    self.agent.energy = max(0.0, self.agent.energy - 2.5 * cost)
+                    self.agent.energy = max(0.0, self.agent.energy - 1.0 * cost)
                     success = True
                     outcome = f"moved_to_({nx},{ny})_{target.terrain.value}"
 

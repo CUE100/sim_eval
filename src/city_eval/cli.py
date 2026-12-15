@@ -15,8 +15,8 @@ from city_eval.world.generator import generate_world
 from city_eval.world.types import WorldConfig
 
 DEFAULT_GOAL = (
-    "Explore the natural terrain, locate fresh water and wild berry bushes, "
-    "and maintain healthy energy and hydration without colliding with obstacles."
+    "Explore the natural environment freely, observe your surroundings, "
+    "and make sensible autonomous decisions."
 )
 
 

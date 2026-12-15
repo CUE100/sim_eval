@@ -394,9 +394,9 @@ def _wrap_text(text: str, max_chars: int = 58) -> list[str]:
 def _action_badge(action: str, outcome: str) -> tuple[str, tuple[int, int, int]] | None:
     if action == "drink_water" and "drank_water" in outcome:
         return ("+35 Hydration", (94, 204, 244))
-    if action == "gather_berries" and "gathered_berries" in outcome:
+    if action == "gather_berries" and "gathered_" in outcome:
         return ("+2 Berries", (242, 108, 120))
-    if action == "eat_berries" and "ate_berries" in outcome:
+    if action == "eat_berries" and "ate_berry" in outcome:
         return ("+25 Energy", (126, 226, 138))
     if action == "rest" and "rested" in outcome:
         return ("+12 Energy", (238, 202, 112))
@@ -716,6 +716,7 @@ def launch_live_run_window(
     updates: queue.Queue[dict[str, Any]] = queue.Queue()
     stop_event = threading.Event()
     retry_event = threading.Event()
+    interrupt_event = threading.Event()
 
     def worker() -> None:
         with TrajectoryLogger(log_path) as logger:
@@ -734,12 +735,13 @@ def launch_live_run_window(
                                     "status": f"RETRY {att}/{total} (HTTP {code}, {delay:.0f}s)",
                                 }
                             ),
+                            interrupt_event=interrupt_event,
                         )
                         break
                     except Exception as exc:  # noqa: BLE001
                         updates.put({"type": "error", "error": str(exc)})
                         retry_event.clear()
-                        while not stop_event.is_set() and not retry_event.wait(0.2):
+                        while not stop_event.is_set() and not retry_event.wait(0.15):
                             pass
                         if stop_event.is_set():
                             return
@@ -789,6 +791,7 @@ def launch_live_run_window(
     cam_start = (cam_x, cam_y)
     mini_rect = pygame.Rect(0, 0, 0, 0)
     model_btn_rect = pygame.Rect(0, 0, 0, 0)
+    retry_btn_rect = pygame.Rect(0, 0, 0, 0)
 
     trail: list[tuple[int, int]] = [(cur_agent["x"], cur_agent["y"])]
     cur_tick = 0
@@ -805,12 +808,26 @@ def launch_live_run_window(
     status_line = "LIVE"
 
     def switch_model(step: int = 1) -> None:
-        nonlocal cur_outcome
+        nonlocal cur_outcome, retry_banner
         new_model = policy.cycle_model(step)
         pygame.display.set_caption(f"city_eval — Live Run ({new_model}, {cfg.width}x{cfg.height}, seed {cfg.seed})")
-        cur_outcome = f"model switched -> {new_model}"
         if has_error:
-            retry_event.set()
+            cur_outcome = f"selected {new_model} — press [R] or click Retry"
+        else:
+            cur_outcome = f"switched -> {new_model} (applies immediately)"
+            retry_banner = None
+            interrupt_event.set()
+
+    def trigger_retry() -> None:
+        nonlocal has_error, is_thinking, retry_banner, think_start_ms, cur_outcome
+        if not has_error:
+            return
+        has_error = False
+        is_thinking = True
+        retry_banner = None
+        think_start_ms = pygame.time.get_ticks()
+        cur_outcome = f"retrying with {policy.model}..."
+        retry_event.set()
 
     running = True
     while running:
@@ -855,16 +872,16 @@ def launch_live_run_window(
                 is_thinking = False
                 retry_banner = None
                 has_error = True
-                status_line = "API ERROR [R Retry / M Switch Model]"
+                status_line = "PAUSED (API ERROR)"
                 cur_outcome = msg["error"]
-                cur_reasoning = "Press [R] to retry or [M] to switch models and resume."
+                cur_reasoning = "Pick a model with [M], then press [R] or click Retry."
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
                 running = False
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_r and has_error:
-                    retry_event.set()
+                    trigger_retry()
                 elif event.key == pygame.K_m:
                     mods = pygame.key.get_mods()
                     switch_model(-1 if (mods & pygame.KMOD_SHIFT) else 1)
@@ -878,7 +895,9 @@ def launch_live_run_window(
                     cam_x = (sw - ww * zoom) * 0.5
                     cam_y = (sh - wh * zoom) * 0.5
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                if model_btn_rect.collidepoint(event.pos):
+                if has_error and retry_btn_rect.collidepoint(event.pos):
+                    trigger_retry()
+                elif model_btn_rect.collidepoint(event.pos):
                     switch_model(1)
                 elif mini_rect.collidepoint(event.pos):
                     follow_agent = False
@@ -989,6 +1008,19 @@ def launch_live_run_window(
         screen.blit(m_bg, (m_x, 14))
         screen.blit(m_surf, (m_x + 9, 20))
         model_btn_rect = pygame.Rect(m_x, 14, m_w, 28)
+
+        if has_error:
+            r_surf = font.render("[R] Retry", True, (255, 226, 146))
+            r_w = r_surf.get_width() + 18
+            r_x = m_x + m_w + 8
+            r_bg = pygame.Surface((r_w, 28), pygame.SRCALPHA)
+            r_bg.fill((48, 34, 18, 232))
+            pygame.draw.rect(r_bg, (242, 192, 92, 190), r_bg.get_rect(), 1, border_radius=8)
+            screen.blit(r_bg, (r_x, 14))
+            screen.blit(r_surf, (r_x + 9, 20))
+            retry_btn_rect = pygame.Rect(r_x, 14, r_w, 28)
+        else:
+            retry_btn_rect = pygame.Rect(0, 0, 0, 0)
 
         _draw_agent_panel(
             screen,
