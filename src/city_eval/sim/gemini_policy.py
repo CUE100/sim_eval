@@ -23,7 +23,7 @@ def _build_ssl_context() -> ssl.SSLContext:
     except Exception:  # noqa: BLE001
         return ssl.create_default_context()
 
-DEFAULT_MODEL = "gemini-4-hydrogen"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 
@@ -101,16 +101,36 @@ class GeminiPolicy:
         model: str = DEFAULT_MODEL,
         api_key: str | None = None,
         temperature: float = 0.2,
-        timeout_s: float = 30.0,
+        thinking_level: str | None = "LOW",
+        timeout_s: float = 60.0,
     ) -> None:
         self.model = model
         self.api_key = api_key or load_api_key()
         self.temperature = temperature
+        self.thinking_level = thinking_level
         self.timeout_s = timeout_s
 
     def decide(self, observation: dict[str, Any]) -> PolicyDecision:
         """Query the live Gemini model for the next action. Never fabricates fallback decisions."""
         url = f"{GEMINI_API_BASE}/{self.model}:generateContent"
+        gen_cfg: dict[str, Any] = {
+            "temperature": self.temperature,
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "reasoning": {"type": "STRING"},
+                    "action": {
+                        "type": "STRING",
+                        "enum": [a.value for a in ActionType],
+                    },
+                },
+                "required": ["reasoning", "action"],
+            },
+        }
+        if self.thinking_level:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
+
         body = {
             "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
             "contents": [
@@ -119,21 +139,7 @@ class GeminiPolicy:
                     "parts": [{"text": json.dumps(observation, separators=(",", ":"))}],
                 }
             ],
-            "generationConfig": {
-                "temperature": self.temperature,
-                "responseMimeType": "application/json",
-                "responseSchema": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "reasoning": {"type": "STRING"},
-                        "action": {
-                            "type": "STRING",
-                            "enum": [a.value for a in ActionType],
-                        },
-                    },
-                    "required": ["reasoning", "action"],
-                },
-            },
+            "generationConfig": gen_cfg,
         }
 
         req = urllib.request.Request(
