@@ -1,15 +1,22 @@
-"""Native 2.5D desktop window viewer powered by pygame-ce (no browser or HTML)."""
+"""Native 2.5D desktop window viewer powered by pygame-ce (world, live Gemini run, and replay)."""
 
 from __future__ import annotations
 
 import math
+import queue
 import random
+import threading
+from pathlib import Path
 from typing import Any
 
+from city_eval.sim.agent import AgentState, SimulationEngine
+from city_eval.sim.gemini_policy import GeminiPolicy
+from city_eval.sim.logger import TrajectoryLogger, load_trajectory
 from city_eval.world.generator import generate_world
 from city_eval.world.types import FeatureType, TerrainType, Tile, WorldConfig, WorldState
 
 TILE_SIZE = 32
+PAD_TOP = 28
 
 TERRAIN_COLORS: dict[TerrainType, list[tuple[int, int, int]]] = {
     TerrainType.DEEP_WATER: [(28, 90, 119), (25, 83, 110), (31, 96, 126), (27, 87, 115)],
@@ -50,17 +57,14 @@ def render_world_surface(world: WorldState, *, show_grid: bool = False) -> Any:
 
     world_w = world.width * TILE_SIZE
     world_h = world.height * TILE_SIZE
-    pad_top = 28  # Room for tall trees at row 0
-    pad_bot = 16  # Room for 2.5D diorama base rim
-    surf = pygame.Surface((world_w, world_h + pad_top + pad_bot), pygame.SRCALPHA)
+    pad_bot = 16
+    surf = pygame.Surface((world_w, world_h + PAD_TOP + pad_bot), pygame.SRCALPHA)
 
-    # 2.5D diorama earth cutaway base
-    pygame.draw.rect(surf, (58, 46, 34), (0, pad_top + world_h, world_w, 11))
-    pygame.draw.rect(surf, (43, 33, 24), (0, pad_top + world_h + 7, world_w, 5))
+    pygame.draw.rect(surf, (58, 46, 34), (0, PAD_TOP + world_h, world_w, 11))
+    pygame.draw.rect(surf, (43, 33, 24), (0, PAD_TOP + world_h + 7, world_w, 5))
 
-    # Pass 1: Terrain tiles + elevation relief + organic ground details
     for y in range(world.height):
-        py = pad_top + y * TILE_SIZE
+        py = PAD_TOP + y * TILE_SIZE
         for x in range(world.width):
             tile = world.tile_at(x, y)
             px = x * TILE_SIZE
@@ -73,12 +77,10 @@ def render_world_surface(world: WorldState, *, show_grid: bool = False) -> Any:
             pygame.draw.rect(surf, base, (px, py, TILE_SIZE, TILE_SIZE))
 
             if _is_water(tile):
-                # Subtle water depth lines & lily pads
                 ripple_col = (190, 236, 248) if tile.terrain is TerrainType.SHALLOW_WATER else (120, 182, 206)
                 pygame.draw.line(surf, ripple_col, (px + 6, py + 11), (px + 18, py + 11), 1)
                 pygame.draw.line(surf, ripple_col, (px + 13, py + 23), (px + 25, py + 23), 1)
 
-                # Shoreline foam along land-adjacent edges
                 foam = (224, 245, 248)
                 n = _tile_or_none(world, x, y - 1)
                 s = _tile_or_none(world, x, y + 1)
@@ -130,9 +132,8 @@ def render_world_surface(world: WorldState, *, show_grid: bool = False) -> Any:
             if show_grid:
                 pygame.draw.rect(surf, (0, 0, 0, 38), (px, py, TILE_SIZE, TILE_SIZE), 1)
 
-    # Pass 1b: Smooth organic connected dirt trails + ground wildflowers
     for y in range(world.height):
-        py = pad_top + y * TILE_SIZE
+        py = PAD_TOP + y * TILE_SIZE
         for x in range(world.width):
             tile = world.tile_at(x, y)
             px = x * TILE_SIZE
@@ -141,9 +142,8 @@ def render_world_surface(world: WorldState, *, show_grid: bool = False) -> Any:
             if tile.feature is FeatureType.WILDFLOWERS:
                 _draw_wildflowers(surf, px, py, x, y)
 
-    # Pass 2: 2.5D depth-sorted features (back-to-front by row y)
     for y in range(world.height):
-        cy = pad_top + y * TILE_SIZE + TILE_SIZE // 2
+        cy = PAD_TOP + y * TILE_SIZE + TILE_SIZE // 2
         for x in range(world.width):
             tile = world.tile_at(x, y)
             cx = x * TILE_SIZE + TILE_SIZE // 2
@@ -160,8 +160,7 @@ def render_world_surface(world: WorldState, *, show_grid: bool = False) -> Any:
             elif tile.feature is FeatureType.FALLEN_LOG:
                 _draw_fallen_log(surf, cx, cy)
 
-    # Crisp subtle frame around the map
-    pygame.draw.rect(surf, (255, 255, 255, 36), (0, pad_top, world_w, world_h), 1)
+    pygame.draw.rect(surf, (255, 255, 255, 36), (0, PAD_TOP, world_w, world_h), 1)
     return surf
 
 
@@ -207,16 +206,13 @@ def _draw_oak_tree(surf: Any, cx: int, cy: int, variant: int) -> None:
     import pygame
 
     s = 0.92 + (variant % 3) * 0.09
-    # Cast shadow + ambient occlusion
     pygame.draw.ellipse(surf, (14, 26, 16, 72), (int(cx - 9 * s), int(cy + 1), int(30 * s), int(14 * s)))
     pygame.draw.ellipse(surf, (10, 20, 12, 55), (int(cx - 7 * s), int(cy + 2), int(15 * s), int(8 * s)))
 
-    # Trunk with sunlit left bark
     trunk_pts = [(cx - 5, cy + 7), (cx - 3, cy - 9), (cx + 3, cy - 9), (cx + 5, cy + 7)]
     pygame.draw.polygon(surf, (86, 59, 36), trunk_pts)
     pygame.draw.rect(surf, (119, 85, 55), (cx - 3, cy - 9, 2, 15))
 
-    # Multi-tier 2.5D canopy
     top_y = int(cy - 17 * s)
     pygame.draw.circle(surf, (36, 82, 40), (cx, top_y + 4), int(14 * s))
     pygame.draw.circle(surf, (54, 114, 54), (cx - 5, top_y + 1), int(10 * s))
@@ -289,30 +285,120 @@ def _draw_fallen_log(surf: Any, cx: int, cy: int) -> None:
     pygame.draw.ellipse(surf, (200, 167, 125), (cx + 8, cy - 3, 5, 8))
 
 
+def _wrap_text(text: str, max_chars: int = 58) -> list[str]:
+    words = text.split()
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        if len(cur) + len(w) + (1 if cur else 0) <= max_chars:
+            cur = f"{cur} {w}".strip()
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines or ["—"]
+
+
+def _draw_agent_overlay(
+    screen: Any,
+    font: Any,
+    agent: dict[str, Any],
+    trail: list[tuple[int, int]],
+    cam_x: float,
+    cam_y: float,
+    zoom: float,
+) -> None:
+    import pygame
+
+    if len(trail) >= 2:
+        pts = [
+            (
+                int(cam_x + (tx + 0.5) * TILE_SIZE * zoom),
+                int(cam_y + (PAD_TOP + (ty + 0.5) * TILE_SIZE) * zoom),
+            )
+            for tx, ty in trail
+        ]
+        pygame.draw.lines(screen, (255, 226, 128), False, pts, max(2, int(2.5 * zoom)))
+
+    ax = int(cam_x + (agent["x"] + 0.5) * TILE_SIZE * zoom)
+    ay = int(cam_y + (PAD_TOP + (agent["y"] + 0.5) * TILE_SIZE) * zoom)
+
+    # Vision radius subtle ring
+    vr = int(agent.get("vision_radius", 5) * TILE_SIZE * zoom)
+    ring_surf = pygame.Surface((vr * 2 + 4, vr * 2 + 4), pygame.SRCALPHA)
+    pygame.draw.circle(ring_surf, (255, 245, 200, 26), (vr + 2, vr + 2), vr)
+    pygame.draw.circle(ring_surf, (255, 245, 200, 95), (vr + 2, vr + 2), vr, 1)
+    screen.blit(ring_surf, (ax - vr - 2, ay - vr - 2))
+
+    # 2.5D agent body + ground shadow
+    r = max(5, int(8 * zoom))
+    pygame.draw.ellipse(screen, (0, 0, 0, 120), (ax - r, ay + int(r * 0.4), r * 2, max(4, int(r * 0.9))))
+    pygame.draw.circle(screen, (230, 96, 68), (ax, ay - int(r * 0.35)), r)
+    pygame.draw.circle(screen, (255, 255, 255), (ax, ay - int(r * 0.35)), r, 2)
+
+    label = font.render(str(agent.get("name", "Agent")), True, (242, 248, 244))
+    bg = pygame.Surface((label.get_width() + 10, 18), pygame.SRCALPHA)
+    bg.fill((14, 20, 17, 215))
+    screen.blit(bg, (ax - bg.get_width() // 2, ay - r - 24))
+    screen.blit(label, (ax - label.get_width() // 2, ay - r - 22))
+
+
+def _draw_agent_panel(
+    screen: Any,
+    font: Any,
+    agent: dict[str, Any],
+    *,
+    tick: int,
+    max_ticks: int,
+    model: str,
+    status_line: str,
+    action: str,
+    outcome: str,
+    reasoning: str,
+    latency_ms: float | None = None,
+) -> None:
+    import pygame
+
+    lines = [
+        f"model: {model}   tick: {tick}/{max_ticks}   {status_line}",
+        f"pos: ({agent['x']}, {agent['y']})  energy: {agent['energy']:.0f}  hydration: {agent['hydration']:.0f}  berries: {agent['berries']}",
+        f"action: {action}   outcome: {outcome}",
+    ]
+    if latency_ms is not None:
+        lines.append(f"latency: {latency_ms:.0f} ms")
+    for r_line in _wrap_text(f"thought: {reasoning}", max_chars=54)[:3]:
+        lines.append(r_line)
+
+    box_w = 480
+    box_h = 18 + len(lines) * 18
+    panel = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
+    panel.fill((14, 20, 17, 224))
+    pygame.draw.rect(panel, (130, 202, 142, 120), panel.get_rect(), 1, border_radius=8)
+    x0 = screen.get_width() - box_w - 14
+    y0 = screen.get_height() - box_h - 14
+    screen.blit(panel, (x0, y0))
+    for i, line in enumerate(lines):
+        col = (144, 220, 156) if i == 0 else (232, 240, 234) if i in (1, 2) else (188, 204, 194)
+        screen.blit(font.render(line, True, col), (x0 + 12, y0 + 9 + i * 18))
+
+
 def launch_window(config: WorldConfig | None = None) -> None:
     """Open the native 2.5D desktop window directly backed by the Python world engine."""
-    try:
-        import pygame
-    except ImportError as exc:
-        raise RuntimeError(
-            "pygame is required for the native desktop window. "
-            "Run with `/usr/local/bin/python3` or install `pygame-ce`."
-        ) from exc
+    import pygame
 
     cfg = config or WorldConfig()
     world = generate_world(cfg)
 
     pygame.init()
     pygame.display.set_caption(f"city_eval — 2.5D Natural World (seed {cfg.seed})")
-    win_w, win_h = 1280, 820
-    screen = pygame.display.set_mode((win_w, win_h), pygame.RESIZABLE)
+    screen = pygame.display.set_mode((1280, 820), pygame.RESIZABLE)
     clock = pygame.time.Clock()
     font = pygame.font.SysFont("Menlo", 13)
-    font_bold = pygame.font.SysFont("Helvetica", 14, bold=True)
 
     show_grid = False
     world_surf = render_world_surface(world, show_grid=show_grid)
-    pad_top = 28
 
     def fit_camera() -> tuple[float, float, float]:
         sw, sh = screen.get_size()
@@ -329,15 +415,7 @@ def launch_window(config: WorldConfig | None = None) -> None:
 
     def rebuild_world(new_seed: int) -> None:
         nonlocal cfg, world, world_surf, cached_zoom, cam_x, cam_y, zoom
-        cfg = WorldConfig(
-            width=cfg.width,
-            height=cfg.height,
-            seed=new_seed,
-            water_level=cfg.water_level,
-            field_threshold=cfg.field_threshold,
-            tree_density=cfg.tree_density,
-            rock_density=cfg.rock_density,
-        )
+        cfg = WorldConfig(width=cfg.width, height=cfg.height, seed=new_seed)
         world = generate_world(cfg)
         world_surf = render_world_surface(world, show_grid=show_grid)
         cached_zoom = -1.0
@@ -382,15 +460,14 @@ def launch_window(config: WorldConfig | None = None) -> None:
                 zoom = next_zoom
 
         keys = pygame.key.get_pressed()
-        pan = 9.0
         if keys[pygame.K_w] or keys[pygame.K_UP]:
-            cam_y += pan
+            cam_y += 9.0
         if keys[pygame.K_s] or keys[pygame.K_DOWN]:
-            cam_y -= pan
+            cam_y -= 9.0
         if keys[pygame.K_a] or keys[pygame.K_LEFT]:
-            cam_x += pan
+            cam_x += 9.0
         if keys[pygame.K_d] or keys[pygame.K_RIGHT]:
-            cam_x -= pan
+            cam_x -= 9.0
 
         if abs(zoom - cached_zoom) > 1e-4 or scaled_surf is None:
             ww, wh = world_surf.get_size()
@@ -402,36 +479,23 @@ def launch_window(config: WorldConfig | None = None) -> None:
         screen.fill((18, 26, 22))
         screen.blit(scaled_surf, (int(cam_x), int(cam_y)))
 
-        # Subtle live water shimmer highlight
-        t_sec = pygame.time.get_ticks() * 0.001
         mx, my = pygame.mouse.get_pos()
         wx = (mx - cam_x) / zoom
-        wy = (my - cam_y) / zoom - pad_top
-        tx = math.floor(wx / TILE_SIZE)
-        ty = math.floor(wy / TILE_SIZE)
-        hovered = _tile_or_none(world, tx, ty)
+        wy = (my - cam_y) / zoom - PAD_TOP
+        hovered = _tile_or_none(world, math.floor(wx / TILE_SIZE), math.floor(wy / TILE_SIZE))
 
         if hovered is not None:
             hx = int(cam_x + hovered.x * TILE_SIZE * zoom)
-            hy = int(cam_y + (pad_top + hovered.y * TILE_SIZE) * zoom)
+            hy = int(cam_y + (PAD_TOP + hovered.y * TILE_SIZE) * zoom)
             hs = max(2, int(TILE_SIZE * zoom))
             pygame.draw.rect(screen, (255, 255, 255), (hx, hy, hs, hs), 2)
 
-        # Render any live agents (empty until Phase 2 real LLM agents are attached)
-        for agent in world.agents:
-            ax = int(cam_x + (agent["x"] + 0.5) * TILE_SIZE * zoom)
-            ay = int(cam_y + (pad_top + (agent["y"] + 0.5) * TILE_SIZE) * zoom)
-            rad = max(4, int(7 * zoom))
-            pygame.draw.circle(screen, (224, 108, 79), (ax, ay), rad)
-            pygame.draw.circle(screen, (255, 255, 255), (ax, ay), rad, 2)
-
-        # Top-left HUD bar
         summary = world.summary()
         trees = summary["feature_counts"]["oak_tree"] + summary["feature_counts"]["pine_tree"]
         top_text = (
             f"city_eval  |  seed {cfg.seed}  |  {world.width}x{world.height}  |  "
             f"{int(summary['walkable_ratio'] * 100)}% walkable  |  {trees} trees  |  "
-            f"{len(world.agents)} agents  |  [R] Seed  [G] Grid  [Space] Reset  [WASD/Drag/Scroll]"
+            f"[R] Seed  [G] Grid  [Space] Reset  [WASD/Drag/Scroll]"
         )
         hud_surf = font.render(top_text, True, (230, 238, 232))
         hud_bg = pygame.Surface((hud_surf.get_width() + 20, 30), pygame.SRCALPHA)
@@ -440,7 +504,6 @@ def launch_window(config: WorldConfig | None = None) -> None:
         screen.blit(hud_bg, (14, 14))
         screen.blit(hud_surf, (24, 21))
 
-        # Bottom-left live tile inspector
         lines = (
             [
                 f"tile:       ({hovered.x}, {hovered.y})",
@@ -453,8 +516,7 @@ def launch_window(config: WorldConfig | None = None) -> None:
             else ["Hover any tile to inspect physical properties"]
         )
         box_h = 16 + len(lines) * 18
-        box_w = 340
-        ins_bg = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
+        ins_bg = pygame.Surface((340, box_h), pygame.SRCALPHA)
         ins_bg.fill((14, 20, 17, 215))
         pygame.draw.rect(ins_bg, (255, 255, 255, 32), ins_bg.get_rect(), 1, border_radius=8)
         by = screen.get_height() - box_h - 14
@@ -463,7 +525,250 @@ def launch_window(config: WorldConfig | None = None) -> None:
             col = (232, 240, 234) if idx == 0 else (182, 198, 188)
             screen.blit(font.render(line, True, col), (24, by + 8 + idx * 18))
 
-        _ = t_sec
+        pygame.display.flip()
+        clock.tick(60)
+
+    pygame.quit()
+
+
+def launch_live_run_window(
+    engine: SimulationEngine,
+    policy: GeminiPolicy,
+    *,
+    steps: int,
+    log_path: Path,
+) -> None:
+    """Run a live Gemini agent step-by-step in a background thread while rendering in 2.5D."""
+    import pygame
+
+    updates: queue.Queue[dict[str, Any]] = queue.Queue()
+    stop_event = threading.Event()
+
+    def worker() -> None:
+        with TrajectoryLogger(log_path) as logger:
+            logger.write_header(engine.world, engine.agent, policy.model)
+            for _ in range(steps):
+                if stop_event.is_set():
+                    break
+                obs = engine.build_observation()
+                try:
+                    decision = policy.decide(obs)
+                except Exception as exc:  # noqa: BLE001
+                    updates.put({"type": "error", "error": str(exc)})
+                    return
+                result = engine.step(decision.action)
+                logger.write_step(obs, decision, result)
+                updates.put(
+                    {
+                        "type": "step",
+                        "tick": result.tick,
+                        "agent": result.agent_after,
+                        "action": decision.action,
+                        "outcome": result.outcome,
+                        "reasoning": decision.reasoning,
+                        "latency_ms": decision.latency_ms,
+                    }
+                )
+        updates.put({"type": "done"})
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+
+    pygame.init()
+    pygame.display.set_caption(f"city_eval — Live Gemini Run ({policy.model}, seed {engine.world.config.seed})")
+    screen = pygame.display.set_mode((1280, 820), pygame.RESIZABLE)
+    clock = pygame.time.Clock()
+    font = pygame.font.SysFont("Menlo", 13)
+
+    world_surf = render_world_surface(engine.world, show_grid=False)
+    sw, sh = screen.get_size()
+    ww, wh = world_surf.get_size()
+    zoom = max(0.45, min(1.5, min((sw - 64) / ww, (sh - 64) / wh)))
+    cam_x = (sw - ww * zoom) * 0.5
+    cam_y = (sh - wh * zoom) * 0.5
+    cached_zoom = -1.0
+    scaled_surf: Any = None
+    dragging = False
+    drag_start = (0, 0)
+    cam_start = (cam_x, cam_y)
+
+    cur_agent = engine.agent.to_dict()
+    trail: list[tuple[int, int]] = [(cur_agent["x"], cur_agent["y"])]
+    cur_tick = 0
+    cur_action = "waiting..."
+    cur_outcome = "querying Gemini API"
+    cur_reasoning = "Awaiting first live Gemini model decision..."
+    cur_latency: float | None = None
+    status_line = "LIVE"
+
+    running = True
+    while running:
+        while True:
+            try:
+                msg = updates.get_nowait()
+            except queue.Empty:
+                break
+            if msg["type"] == "step":
+                cur_tick = msg["tick"]
+                cur_agent = msg["agent"]
+                cur_action = msg["action"]
+                cur_outcome = msg["outcome"]
+                cur_reasoning = msg["reasoning"]
+                cur_latency = msg["latency_ms"]
+                trail.append((cur_agent["x"], cur_agent["y"]))
+            elif msg["type"] == "done":
+                status_line = f"DONE (saved {log_path.name})"
+            elif msg["type"] == "error":
+                status_line = "API ERROR"
+                cur_outcome = msg["error"][:65]
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
+                running = False
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                dragging = True
+                drag_start = event.pos
+                cam_start = (cam_x, cam_y)
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                dragging = False
+            elif event.type == pygame.MOUSEMOTION and dragging:
+                cam_x = cam_start[0] + (event.pos[0] - drag_start[0])
+                cam_y = cam_start[1] + (event.pos[1] - drag_start[1])
+            elif event.type == pygame.MOUSEWHEEL:
+                mx, my = pygame.mouse.get_pos()
+                factor = 1.12 if event.y > 0 else 0.89
+                next_zoom = max(0.35, min(2.6, zoom * factor))
+                cam_x = mx - ((mx - cam_x) / zoom) * next_zoom
+                cam_y = my - ((my - cam_y) / zoom) * next_zoom
+                zoom = next_zoom
+
+        if abs(zoom - cached_zoom) > 1e-4 or scaled_surf is None:
+            scaled_surf = pygame.transform.smoothscale(
+                world_surf, (max(1, int(ww * zoom)), max(1, int(wh * zoom)))
+            )
+            cached_zoom = zoom
+
+        screen.fill((18, 26, 22))
+        screen.blit(scaled_surf, (int(cam_x), int(cam_y)))
+        _draw_agent_overlay(screen, font, cur_agent, trail, cam_x, cam_y, zoom)
+        _draw_agent_panel(
+            screen,
+            font,
+            cur_agent,
+            tick=cur_tick,
+            max_ticks=steps,
+            model=policy.model,
+            status_line=status_line,
+            action=cur_action,
+            outcome=cur_outcome,
+            reasoning=cur_reasoning,
+            latency_ms=cur_latency,
+        )
+
+        pygame.display.flip()
+        clock.tick(60)
+
+    stop_event.set()
+    pygame.quit()
+
+
+def launch_replay_window(log_path: Path) -> None:
+    """Replay a recorded real JSONL trajectory in the native 2.5D desktop window."""
+    import pygame
+
+    header, steps = load_trajectory(log_path)
+    cfg_dict = header["world"]["config"]
+    world = generate_world(
+        WorldConfig(
+            width=cfg_dict["width"],
+            height=cfg_dict["height"],
+            seed=cfg_dict["seed"],
+            water_level=cfg_dict["water_level"],
+            field_threshold=cfg_dict["field_threshold"],
+            tree_density=cfg_dict["tree_density"],
+            rock_density=cfg_dict["rock_density"],
+        )
+    )
+    model = header.get("model", "unknown")
+    init_agent = header["agent_init"]
+
+    pygame.init()
+    pygame.display.set_caption(f"city_eval — Replay {log_path.name} ({model})")
+    screen = pygame.display.set_mode((1280, 820), pygame.RESIZABLE)
+    clock = pygame.time.Clock()
+    font = pygame.font.SysFont("Menlo", 13)
+
+    world_surf = render_world_surface(world, show_grid=False)
+    sw, sh = screen.get_size()
+    ww, wh = world_surf.get_size()
+    zoom = max(0.45, min(1.5, min((sw - 64) / ww, (sh - 64) / wh)))
+    cam_x = (sw - ww * zoom) * 0.5
+    cam_y = (sh - wh * zoom) * 0.5
+    cached_zoom = -1.0
+    scaled_surf: Any = None
+
+    idx = 0
+    playing = True
+    last_step_ms = pygame.time.get_ticks()
+    step_interval_ms = 650
+
+    running = True
+    while running:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
+                running = False
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_SPACE:
+                    playing = not playing
+                elif event.key == pygame.K_RIGHT:
+                    playing = False
+                    idx = min(len(steps), idx + 1)
+                elif event.key == pygame.K_LEFT:
+                    playing = False
+                    idx = max(0, idx - 1)
+
+        now = pygame.time.get_ticks()
+        if playing and idx < len(steps) and now - last_step_ms >= step_interval_ms:
+            idx += 1
+            last_step_ms = now
+
+        if abs(zoom - cached_zoom) > 1e-4 or scaled_surf is None:
+            scaled_surf = pygame.transform.smoothscale(
+                world_surf, (max(1, int(ww * zoom)), max(1, int(wh * zoom)))
+            )
+            cached_zoom = zoom
+
+        trail = [(init_agent["x"], init_agent["y"])] + [
+            (s["result"]["agent_after"]["x"], s["result"]["agent_after"]["y"]) for s in steps[:idx]
+        ]
+        if idx == 0:
+            cur_agent = init_agent
+            action, outcome, reasoning, latency = "init", "spawned", "Initial state before tick 1.", None
+        else:
+            st = steps[idx - 1]
+            cur_agent = st["result"]["agent_after"]
+            action = st["decision"]["action"]
+            outcome = st["result"]["outcome"]
+            reasoning = st["decision"]["reasoning"]
+            latency = st["decision"].get("latency_ms")
+
+        screen.fill((18, 26, 22))
+        screen.blit(scaled_surf, (int(cam_x), int(cam_y)))
+        _draw_agent_overlay(screen, font, cur_agent, trail, cam_x, cam_y, zoom)
+        _draw_agent_panel(
+            screen,
+            font,
+            cur_agent,
+            tick=idx,
+            max_ticks=len(steps),
+            model=model,
+            status_line="PLAYING [Space/Left/Right]" if playing else "PAUSED [Space/Left/Right]",
+            action=action,
+            outcome=outcome,
+            reasoning=reasoning,
+            latency_ms=latency,
+        )
+
         pygame.display.flip()
         clock.tick(60)
 

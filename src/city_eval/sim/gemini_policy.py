@@ -1,0 +1,204 @@
+"""Real Gemini API policy client (zero mocked, hardcoded, or fallback actions)."""
+
+from __future__ import annotations
+
+import json
+import os
+import ssl
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from city_eval.sim.agent import ActionType
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    try:
+        import certifi  # type: ignore[import-not-found]
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:  # noqa: BLE001
+        return ssl.create_default_context()
+
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+
+
+def load_api_key(env_path: Path | None = None) -> str:
+    """Load GEMINI_API_KEY from environment or local .env file."""
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if key:
+        return key
+
+    candidates = [env_path] if env_path is not None else [Path.cwd() / ".env", Path(__file__).resolve().parents[3] / ".env"]
+    for path in candidates:
+        if path is not None and path.is_file():
+            for raw_line in path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == "GEMINI_API_KEY":
+                    val = v.strip().strip('"').strip("'")
+                    if val:
+                        return val
+    raise RuntimeError(
+        "GEMINI_API_KEY not found in environment or .env file. "
+        "Set GEMINI_API_KEY before running real Gemini agent evaluations."
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyDecision:
+    model: str
+    action: str
+    reasoning: str
+    latency_ms: float
+    prompt_tokens: int | None
+    output_tokens: int | None
+    parse_ok: bool
+    raw_text: str
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "action": self.action,
+            "reasoning": self.reasoning,
+            "latency_ms": round(self.latency_ms, 1),
+            "prompt_tokens": self.prompt_tokens,
+            "output_tokens": self.output_tokens,
+            "parse_ok": self.parse_ok,
+            "raw_text": self.raw_text,
+            "error": self.error,
+        }
+
+
+SYSTEM_INSTRUCTION = (
+    "You are an autonomous agent situated in a grounded real-life natural outdoor environment "
+    "(grass, open fields, water streams, shorelines, trees, berry bushes, boulders, dirt paths). "
+    "There are no buildings or fantasy items. "
+    "On each tick you receive your current state, local line-of-sight observations, and recent outcomes. "
+    "Choose exactly one action from valid_actions to pursue your goal while maintaining energy and hydration. "
+    "Respond strictly as JSON with keys `reasoning` (1 concise sentence) and `action` (exact string from valid_actions)."
+)
+
+
+class GeminiPolicy:
+    """Calls the live Gemini REST API with structured JSON output."""
+
+    def __init__(
+        self,
+        *,
+        model: str = DEFAULT_MODEL,
+        api_key: str | None = None,
+        temperature: float = 0.2,
+        timeout_s: float = 30.0,
+    ) -> None:
+        self.model = model
+        self.api_key = api_key or load_api_key()
+        self.temperature = temperature
+        self.timeout_s = timeout_s
+
+    def decide(self, observation: dict[str, Any]) -> PolicyDecision:
+        """Query the live Gemini model for the next action. Never fabricates fallback decisions."""
+        url = f"{GEMINI_API_BASE}/{self.model}:generateContent"
+        body = {
+            "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": json.dumps(observation, separators=(",", ":"))}],
+                }
+            ],
+            "generationConfig": {
+                "temperature": self.temperature,
+                "responseMimeType": "application/json",
+                "responseSchema": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "reasoning": {"type": "STRING"},
+                        "action": {
+                            "type": "STRING",
+                            "enum": [a.value for a in ActionType],
+                        },
+                    },
+                    "required": ["reasoning", "action"],
+                },
+            },
+        }
+
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": self.api_key,
+            },
+            method="POST",
+        )
+
+        t0 = time.perf_counter()
+        raw_payload: dict[str, Any] | None = None
+        last_err: Exception | None = None
+        ssl_ctx = _build_ssl_context()
+
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_s, context=ssl_ctx) as resp:
+                    raw_payload = json.loads(resp.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")[:500]
+                last_err = RuntimeError(f"Gemini API HTTP {exc.code}: {detail}")
+                if exc.code in (429, 500, 503) and attempt < 3:
+                    time.sleep(1.5 * (2**attempt))
+                    continue
+                raise last_err from exc
+            except urllib.error.URLError as exc:
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                raise RuntimeError(f"Gemini API network error after {elapsed:.0f}ms: {exc.reason}") from exc
+
+        if raw_payload is None:
+            raise last_err or RuntimeError("Gemini API returned no payload.")
+
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        usage = raw_payload.get("usageMetadata", {})
+        prompt_tokens = usage.get("promptTokenCount")
+        output_tokens = usage.get("candidatesTokenCount")
+
+        candidates = raw_payload.get("candidates") or []
+        raw_text = ""
+        if candidates:
+            parts = candidates[0].get("content", {}).get("parts", [])
+            raw_text = "".join(p.get("text", "") for p in parts).strip()
+
+        try:
+            parsed = json.loads(raw_text)
+            action = str(parsed["action"])
+            reasoning = str(parsed.get("reasoning", "")).strip()
+            return PolicyDecision(
+                model=self.model,
+                action=action,
+                reasoning=reasoning,
+                latency_ms=latency_ms,
+                prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens,
+                parse_ok=True,
+                raw_text=raw_text,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return PolicyDecision(
+                model=self.model,
+                action="invalid_json_response",
+                reasoning="",
+                latency_ms=latency_ms,
+                prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens,
+                parse_ok=False,
+                raw_text=raw_text,
+                error=f"{type(exc).__name__}: {exc}",
+            )
