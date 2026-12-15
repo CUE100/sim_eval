@@ -715,6 +715,7 @@ def launch_live_run_window(
 
     updates: queue.Queue[dict[str, Any]] = queue.Queue()
     stop_event = threading.Event()
+    retry_event = threading.Event()
 
     def worker() -> None:
         with TrajectoryLogger(log_path) as logger:
@@ -723,11 +724,28 @@ def launch_live_run_window(
                 if stop_event.is_set():
                     break
                 obs = engine.build_observation()
-                try:
-                    decision = policy.decide(obs)
-                except Exception as exc:  # noqa: BLE001
-                    updates.put({"type": "error", "error": str(exc)})
-                    return
+                while not stop_event.is_set():
+                    try:
+                        decision = policy.decide(
+                            obs,
+                            on_retry=lambda att, total, code, delay: updates.put(
+                                {
+                                    "type": "retry",
+                                    "status": f"RETRY {att}/{total} (HTTP {code}, {delay:.0f}s)",
+                                }
+                            ),
+                        )
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        updates.put({"type": "error", "error": str(exc)})
+                        retry_event.clear()
+                        while not stop_event.is_set() and not retry_event.wait(0.2):
+                            pass
+                        if stop_event.is_set():
+                            return
+                        updates.put({"type": "resuming"})
+                if stop_event.is_set():
+                    break
                 result = engine.step(decision.action)
                 logger.write_step(obs, decision, result)
                 updates.put(
@@ -778,6 +796,8 @@ def launch_live_run_window(
     cur_reasoning = "Awaiting first live Gemini model decision..."
     cur_latency: float | None = None
     is_thinking = True
+    has_error = False
+    retry_banner: str | None = None
     think_start_ms = pygame.time.get_ticks()
     event_badge: tuple[str, tuple[int, int, int]] | None = None
     badge_start_ms = 0
@@ -807,21 +827,36 @@ def launch_live_run_window(
                     event_badge = badge
                     badge_start_ms = pygame.time.get_ticks()
                 think_start_ms = pygame.time.get_ticks()
+                retry_banner = None
+                has_error = False
                 is_thinking = cur_tick < steps
+            elif msg["type"] == "retry":
+                retry_banner = msg["status"]
+            elif msg["type"] == "resuming":
+                retry_banner = None
+                has_error = False
+                is_thinking = True
+                think_start_ms = pygame.time.get_ticks()
+                cur_outcome = "retrying Gemini API..."
             elif msg["type"] == "done":
                 is_thinking = False
+                retry_banner = None
                 status_line = f"DONE ({log_path.name})"
             elif msg["type"] == "error":
                 is_thinking = False
-                status_line = "API ERROR"
+                retry_banner = None
+                has_error = True
+                status_line = "API ERROR [Press R to Retry]"
                 cur_outcome = msg["error"]
-                cur_reasoning = "API call failed; check error details above."
+                cur_reasoning = "Temporary API error. Press [R] to retry from this tick."
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
                 running = False
             elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_f:
+                if event.key == pygame.K_r and has_error:
+                    retry_event.set()
+                elif event.key == pygame.K_f:
                     follow_agent = not follow_agent
                 elif event.key == pygame.K_SPACE:
                     follow_agent = False
@@ -883,7 +918,12 @@ def launch_live_run_window(
 
         now_ms = pygame.time.get_ticks()
         elapsed_think = (now_ms - think_start_ms) / 1000.0
-        live_status = f"THINKING {elapsed_think:.1f}s" if is_thinking else status_line
+        if retry_banner:
+            live_status = retry_banner
+        elif is_thinking:
+            live_status = f"THINKING {elapsed_think:.1f}s"
+        else:
+            live_status = status_line
 
         badge_alpha = 0
         if event_badge is not None:

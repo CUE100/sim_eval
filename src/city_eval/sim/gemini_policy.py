@@ -112,7 +112,12 @@ class GeminiPolicy:
         self.thinking_level = thinking_level
         self.timeout_s = timeout_s
 
-    def decide(self, observation: dict[str, Any]) -> PolicyDecision:
+    def decide(
+        self,
+        observation: dict[str, Any],
+        *,
+        on_retry: Any | None = None,
+    ) -> PolicyDecision:
         """Query the live Gemini model for the next action. Never fabricates fallback decisions."""
         url = f"{GEMINI_API_BASE}/{self.model}:generateContent"
         gen_cfg: dict[str, Any] = {
@@ -158,8 +163,9 @@ class GeminiPolicy:
         raw_payload: dict[str, Any] | None = None
         last_err: Exception | None = None
         ssl_ctx = _build_ssl_context()
+        max_attempts = 6
 
-        for attempt in range(4):
+        for attempt in range(max_attempts):
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout_s, context=ssl_ctx) as resp:
                     raw_payload = json.loads(resp.read().decode("utf-8"))
@@ -174,8 +180,11 @@ class GeminiPolicy:
                 except Exception:  # noqa: BLE001
                     pass
                 last_err = RuntimeError(f"Gemini API HTTP {exc.code}: {msg}")
-                if exc.code in (429, 500, 503) and attempt < 3:
-                    time.sleep(1.5 * (2**attempt))
+                if exc.code in (429, 500, 503) and attempt < max_attempts - 1:
+                    delay = min(12.0, 1.5 * (2**attempt)) + (0.25 * (attempt + 1))
+                    if on_retry is not None:
+                        on_retry(attempt + 1, max_attempts, exc.code, delay)
+                    time.sleep(delay)
                     continue
                 raise last_err from exc
             except urllib.error.URLError as exc:
