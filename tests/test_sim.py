@@ -28,6 +28,10 @@ class SimulationEngineTests(unittest.TestCase):
         self.assertEqual(obs["agent"]["y"], sy)
         self.assertIn("affordances", obs)
         self.assertIn("nearest_visible", obs)
+        self.assertIn("local_map", obs)
+        self.assertEqual(len(obs["local_map"]), 11)
+        self.assertEqual(obs["local_map"][5][5], "@")
+        self.assertEqual(obs["agent"]["recent_positions"], [[sx, sy]])
         self.assertGreater(obs["visible_tile_count"], 0)
 
     def test_invalid_action_recorded_as_real_failure(self) -> None:

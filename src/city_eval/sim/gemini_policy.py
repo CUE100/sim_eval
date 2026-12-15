@@ -92,8 +92,11 @@ SYSTEM_INSTRUCTION = (
     "You are an autonomous agent situated in a grounded real-life natural outdoor environment "
     "(grass, open fields, water streams, shorelines, trees, berry bushes, boulders, dirt paths). "
     "There are no buildings or fantasy items. "
-    "On each tick you receive your current state, local observations, available interactions (`affordances`), and your goal. "
-    "Moving, resting, drinking water, and gathering or eating berries are simply available capabilities you may use when relevant—"
+    "On each tick you receive your current state, `recent_positions`, a line-of-sight `local_map` "
+    "(north=up, east=right; @=you, .=walkable, ==path, ~=water, #=obstacle, B=berry_bush, ?=occluded), "
+    "available interactions (`affordances`), and your goal. "
+    "Use `local_map` and `recent_positions` to see open corridors around rivers or obstacles and avoid oscillating in loops. "
+    "Moving, resting, drinking water, and gathering or eating berries are simply available capabilities to use when relevant—"
     "follow your own goal and judgment rather than prioritizing any single action by default. "
     "Choose exactly one action from valid_actions and respond strictly as JSON with keys `reasoning` (1 concise sentence) and `action`."
 )
@@ -109,7 +112,7 @@ class GeminiPolicy:
         api_key: str | None = None,
         temperature: float = 0.2,
         thinking_level: str | None = "LOW",
-        timeout_s: float = 60.0,
+        timeout_s: float = 25.0,
     ) -> None:
         self.model = model
         self.api_key = api_key or load_api_key()
@@ -180,7 +183,10 @@ class GeminiPolicy:
         self,
         observation: dict[str, Any],
         *,
+        model_override: str | None = None,
+        on_attempt: Any | None = None,
         on_retry: Any | None = None,
+        cancel_check: Any | None = None,
         interrupt_event: Any | None = None,
     ) -> PolicyDecision:
         """Query the live Gemini model for the next action. Never fabricates fallback decisions."""
@@ -188,15 +194,15 @@ class GeminiPolicy:
         raw_payload: dict[str, Any] | None = None
         last_err: Exception | None = None
         ssl_ctx = _build_ssl_context()
-        max_attempts = 6
+        max_attempts = 4
         include_thinking = True
-        model_name = self.model
+        model_name = model_override or self.model
 
         for attempt in range(max_attempts):
-            if interrupt_event is not None and interrupt_event.is_set():
-                interrupt_event.clear()
-                include_thinking = True
-            model_name = self.model
+            if cancel_check is not None and cancel_check():
+                raise RuntimeError("Request superseded by model switch.")
+            if on_attempt is not None:
+                on_attempt(attempt + 1, max_attempts, model_name)
             req = self._build_request(model_name, observation, include_thinking=include_thinking)
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout_s, context=ssl_ctx) as resp:
@@ -216,13 +222,13 @@ class GeminiPolicy:
                     continue
                 last_err = RuntimeError(f"Gemini API HTTP {exc.code} ({model_name}): {msg}")
                 if exc.code in (429, 500, 503) and attempt < max_attempts - 1:
-                    delay = min(10.0, 1.5 * (2**attempt)) + (0.25 * (attempt + 1))
+                    delay = min(6.0, 1.2 * (2**attempt))
                     if on_retry is not None:
                         on_retry(attempt + 1, max_attempts, exc.code, delay)
                     if interrupt_event is not None:
                         if interrupt_event.wait(delay):
-                            interrupt_event.clear()
-                            include_thinking = True
+                            if cancel_check is not None and cancel_check():
+                                raise RuntimeError("Request superseded by model switch.") from exc
                     else:
                         time.sleep(delay)
                     continue

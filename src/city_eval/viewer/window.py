@@ -710,62 +710,13 @@ def launch_live_run_window(
     steps: int,
     log_path: Path,
 ) -> None:
-    """Run a live Gemini agent step-by-step in a background thread while rendering in 2.5D."""
+    """Run a live Gemini agent step-by-step asynchronously with instant non-blocking model switching."""
     import pygame
 
     updates: queue.Queue[dict[str, Any]] = queue.Queue()
     stop_event = threading.Event()
-    retry_event = threading.Event()
-    interrupt_event = threading.Event()
-
-    def worker() -> None:
-        with TrajectoryLogger(log_path) as logger:
-            logger.write_header(engine.world, engine.agent, policy.model)
-            for _ in range(steps):
-                if stop_event.is_set():
-                    break
-                obs = engine.build_observation()
-                while not stop_event.is_set():
-                    try:
-                        decision = policy.decide(
-                            obs,
-                            on_retry=lambda att, total, code, delay: updates.put(
-                                {
-                                    "type": "retry",
-                                    "status": f"RETRY {att}/{total} (HTTP {code}, {delay:.0f}s)",
-                                }
-                            ),
-                            interrupt_event=interrupt_event,
-                        )
-                        break
-                    except Exception as exc:  # noqa: BLE001
-                        updates.put({"type": "error", "error": str(exc)})
-                        retry_event.clear()
-                        while not stop_event.is_set() and not retry_event.wait(0.15):
-                            pass
-                        if stop_event.is_set():
-                            return
-                        updates.put({"type": "resuming"})
-                if stop_event.is_set():
-                    break
-                result = engine.step(decision.action)
-                logger.write_step(obs, decision, result)
-                updates.put(
-                    {
-                        "type": "step",
-                        "tick": result.tick,
-                        "agent": result.agent_after,
-                        "action": decision.action,
-                        "outcome": result.outcome,
-                        "reasoning": decision.reasoning,
-                        "latency_ms": decision.latency_ms,
-                        "depleted_bush": list(result.depleted_bush) if result.depleted_bush else None,
-                    }
-                )
-        updates.put({"type": "done"})
-
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
+    active_gen = 0
+    cur_interrupt: threading.Event | None = None
 
     pygame.init()
     cfg = engine.world.config
@@ -796,10 +747,10 @@ def launch_live_run_window(
     trail: list[tuple[int, int]] = [(cur_agent["x"], cur_agent["y"])]
     cur_tick = 0
     cur_action = "waiting..."
-    cur_outcome = "querying Gemini API"
+    cur_outcome = f"querying {policy.model}..."
     cur_reasoning = "Awaiting first live Gemini model decision..."
     cur_latency: float | None = None
-    is_thinking = True
+    is_thinking = False
     has_error = False
     retry_banner: str | None = None
     think_start_ms = pygame.time.get_ticks()
@@ -807,239 +758,290 @@ def launch_live_run_window(
     badge_start_ms = 0
     status_line = "LIVE"
 
+    def start_tick_request() -> None:
+        nonlocal active_gen, cur_interrupt, is_thinking, has_error, retry_banner, think_start_ms, cur_outcome
+        if cur_tick >= steps or stop_event.is_set():
+            is_thinking = False
+            return
+        active_gen += 1
+        my_gen = active_gen
+        if cur_interrupt is not None:
+            cur_interrupt.set()
+        my_interrupt = threading.Event()
+        cur_interrupt = my_interrupt
+
+        obs = engine.build_observation()
+        target_model = policy.model
+        is_thinking = True
+        has_error = False
+        retry_banner = None
+        think_start_ms = pygame.time.get_ticks()
+        cur_outcome = f"querying {target_model}..."
+
+        def _run_one() -> None:
+            try:
+                decision = policy.decide(
+                    obs,
+                    model_override=target_model,
+                    on_attempt=lambda att, total, m: updates.put(
+                        {"type": "attempt", "gen": my_gen, "attempt": att, "total": total, "model": m}
+                    ),
+                    on_retry=lambda att, total, code, delay: updates.put(
+                        {
+                            "type": "retry",
+                            "gen": my_gen,
+                            "status": f"RETRY {att}/{total} (HTTP {code}, {delay:.0f}s)",
+                        }
+                    ),
+                    cancel_check=lambda: active_gen != my_gen or stop_event.is_set(),
+                    interrupt_event=my_interrupt,
+                )
+            except Exception as exc:  # noqa: BLE001
+                if active_gen == my_gen and not stop_event.is_set():
+                    updates.put({"type": "error", "gen": my_gen, "error": str(exc)})
+                return
+            if active_gen == my_gen and not stop_event.is_set():
+                updates.put({"type": "decision", "gen": my_gen, "obs": obs, "decision": decision})
+
+        threading.Thread(target=_run_one, daemon=True).start()
+
     def switch_model(step: int = 1) -> None:
-        nonlocal cur_outcome, retry_banner
+        nonlocal cur_outcome
         new_model = policy.cycle_model(step)
         pygame.display.set_caption(f"city_eval — Live Run ({new_model}, {cfg.width}x{cfg.height}, seed {cfg.seed})")
         if has_error:
             cur_outcome = f"selected {new_model} — press [R] or click Retry"
+        elif is_thinking and cur_tick < steps:
+            start_tick_request()
         else:
-            cur_outcome = f"switched -> {new_model} (applies immediately)"
-            retry_banner = None
-            interrupt_event.set()
+            cur_outcome = f"switched -> {new_model}"
 
-    def trigger_retry() -> None:
-        nonlocal has_error, is_thinking, retry_banner, think_start_ms, cur_outcome
-        if not has_error:
-            return
-        has_error = False
-        is_thinking = True
-        retry_banner = None
-        think_start_ms = pygame.time.get_ticks()
-        cur_outcome = f"retrying with {policy.model}..."
-        retry_event.set()
+    with TrajectoryLogger(log_path) as logger:
+        logger.write_header(engine.world, engine.agent, policy.model)
+        start_tick_request()
 
-    running = True
-    while running:
-        while True:
-            try:
-                msg = updates.get_nowait()
-            except queue.Empty:
-                break
-            if msg["type"] == "step":
-                cur_tick = msg["tick"]
-                cur_agent = msg["agent"]
-                cur_action = msg["action"]
-                cur_outcome = msg["outcome"]
-                cur_reasoning = msg["reasoning"]
-                cur_latency = msg["latency_ms"]
-                trail.append((cur_agent["x"], cur_agent["y"]))
-                depleted = msg.get("depleted_bush")
-                if depleted is not None:
-                    _deplete_bush_on_surface(world_surf, int(depleted[0]), int(depleted[1]))
-                    mini_surf = _build_minimap(world_surf)
-                badge = _action_badge(cur_action, cur_outcome)
-                if badge is not None:
-                    event_badge = badge
-                    badge_start_ms = pygame.time.get_ticks()
-                think_start_ms = pygame.time.get_ticks()
-                retry_banner = None
-                has_error = False
-                is_thinking = cur_tick < steps
-            elif msg["type"] == "retry":
-                retry_banner = msg["status"]
-            elif msg["type"] == "resuming":
-                retry_banner = None
-                has_error = False
-                is_thinking = True
-                think_start_ms = pygame.time.get_ticks()
-                cur_outcome = f"retrying with {policy.model}..."
-            elif msg["type"] == "done":
-                is_thinking = False
-                retry_banner = None
-                status_line = f"DONE ({log_path.name})"
-            elif msg["type"] == "error":
-                is_thinking = False
-                retry_banner = None
-                has_error = True
-                status_line = "PAUSED (API ERROR)"
-                cur_outcome = msg["error"]
-                cur_reasoning = "Pick a model with [M], then press [R] or click Retry."
+        running = True
+        while running:
+            while True:
+                try:
+                    msg = updates.get_nowait()
+                except queue.Empty:
+                    break
+                if msg.get("gen") != active_gen:
+                    continue
+                if msg["type"] == "attempt":
+                    retry_banner = None
+                    think_start_ms = pygame.time.get_ticks()
+                    att = msg["attempt"]
+                    cur_outcome = (
+                        f"querying {msg['model']}..."
+                        if att == 1
+                        else f"retrying {msg['model']} (attempt {att}/{msg['total']})..."
+                    )
+                elif msg["type"] == "retry":
+                    retry_banner = msg["status"]
+                elif msg["type"] == "decision":
+                    decision = msg["decision"]
+                    obs = msg["obs"]
+                    result = engine.step(decision.action)
+                    logger.write_step(obs, decision, result)
 
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
-                running = False
-            elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_r and has_error:
-                    trigger_retry()
-                elif event.key == pygame.K_m:
-                    mods = pygame.key.get_mods()
-                    switch_model(-1 if (mods & pygame.KMOD_SHIFT) else 1)
-                elif event.key == pygame.K_f:
-                    follow_agent = not follow_agent
-                elif event.key == pygame.K_SPACE:
-                    follow_agent = False
-                    sw, sh = screen.get_size()
-                    ww, wh = world_surf.get_size()
-                    zoom = max(0.22, min(1.35, min((sw - 64) / ww, (sh - 64) / wh)))
-                    cam_x = (sw - ww * zoom) * 0.5
-                    cam_y = (sh - wh * zoom) * 0.5
-            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                if has_error and retry_btn_rect.collidepoint(event.pos):
-                    trigger_retry()
-                elif model_btn_rect.collidepoint(event.pos):
-                    switch_model(1)
-                elif mini_rect.collidepoint(event.pos):
-                    follow_agent = False
-                    ww, wh = world_surf.get_size()
-                    sw, sh = screen.get_size()
-                    rel_x = (event.pos[0] - mini_rect.x) / max(1, mini_rect.width)
-                    rel_y = (event.pos[1] - mini_rect.y) / max(1, mini_rect.height)
-                    cam_x = sw * 0.5 - rel_x * ww * zoom
-                    cam_y = sh * 0.5 - rel_y * wh * zoom
-                else:
-                    follow_agent = False
-                    dragging = True
-                    drag_start = event.pos
-                    cam_start = (cam_x, cam_y)
-            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
-                dragging = False
-            elif event.type == pygame.MOUSEMOTION and dragging:
-                cam_x = cam_start[0] + (event.pos[0] - drag_start[0])
-                cam_y = cam_start[1] + (event.pos[1] - drag_start[1])
-            elif event.type == pygame.MOUSEWHEEL:
-                mx, my = pygame.mouse.get_pos()
-                factor = 1.12 if event.y > 0 else 0.89
-                next_zoom = max(0.2, min(2.6, zoom * factor))
-                cam_x = mx - ((mx - cam_x) / zoom) * next_zoom
-                cam_y = my - ((my - cam_y) / zoom) * next_zoom
-                zoom = next_zoom
+                    cur_tick = result.tick
+                    cur_agent = result.agent_after
+                    cur_action = decision.action
+                    cur_outcome = result.outcome
+                    cur_reasoning = decision.reasoning
+                    cur_latency = decision.latency_ms
+                    trail.append((cur_agent["x"], cur_agent["y"]))
+                    if result.depleted_bush is not None:
+                        _deplete_bush_on_surface(world_surf, result.depleted_bush[0], result.depleted_bush[1])
+                        mini_surf = _build_minimap(world_surf)
+                    badge = _action_badge(cur_action, cur_outcome)
+                    if badge is not None:
+                        event_badge = badge
+                        badge_start_ms = pygame.time.get_ticks()
 
-        keys = pygame.key.get_pressed()
-        if keys[pygame.K_w] or keys[pygame.K_UP]:
-            follow_agent = False
-            cam_y += 12.0
-        if keys[pygame.K_s] or keys[pygame.K_DOWN]:
-            follow_agent = False
-            cam_y -= 12.0
-        if keys[pygame.K_a] or keys[pygame.K_LEFT]:
-            follow_agent = False
-            cam_x += 12.0
-        if keys[pygame.K_d] or keys[pygame.K_RIGHT]:
-            follow_agent = False
-            cam_x -= 12.0
+                    retry_banner = None
+                    has_error = False
+                    if cur_tick < steps:
+                        start_tick_request()
+                    else:
+                        is_thinking = False
+                        status_line = f"DONE ({log_path.name})"
+                elif msg["type"] == "error":
+                    is_thinking = False
+                    retry_banner = None
+                    has_error = True
+                    status_line = "PAUSED (API ERROR)"
+                    cur_outcome = msg["error"]
+                    cur_reasoning = "Pick a model with [M], then press [R] or click Retry."
 
-        render_x += (cur_agent["x"] - render_x) * 0.22
-        render_y += (cur_agent["y"] - render_y) * 0.22
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
+                    running = False
+                elif event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_r and has_error:
+                        start_tick_request()
+                    elif event.key == pygame.K_m:
+                        mods = pygame.key.get_mods()
+                        switch_model(-1 if (mods & pygame.KMOD_SHIFT) else 1)
+                    elif event.key == pygame.K_f:
+                        follow_agent = not follow_agent
+                    elif event.key == pygame.K_SPACE:
+                        follow_agent = False
+                        sw, sh = screen.get_size()
+                        ww, wh = world_surf.get_size()
+                        zoom = max(0.22, min(1.35, min((sw - 64) / ww, (sh - 64) / wh)))
+                        cam_x = (sw - ww * zoom) * 0.5
+                        cam_y = (sh - wh * zoom) * 0.5
+                elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    if has_error and retry_btn_rect.collidepoint(event.pos):
+                        start_tick_request()
+                    elif model_btn_rect.collidepoint(event.pos):
+                        switch_model(1)
+                    elif mini_rect.collidepoint(event.pos):
+                        follow_agent = False
+                        ww, wh = world_surf.get_size()
+                        sw, sh = screen.get_size()
+                        rel_x = (event.pos[0] - mini_rect.x) / max(1, mini_rect.width)
+                        rel_y = (event.pos[1] - mini_rect.y) / max(1, mini_rect.height)
+                        cam_x = sw * 0.5 - rel_x * ww * zoom
+                        cam_y = sh * 0.5 - rel_y * wh * zoom
+                    else:
+                        follow_agent = False
+                        dragging = True
+                        drag_start = event.pos
+                        cam_start = (cam_x, cam_y)
+                elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                    dragging = False
+                elif event.type == pygame.MOUSEMOTION and dragging:
+                    cam_x = cam_start[0] + (event.pos[0] - drag_start[0])
+                    cam_y = cam_start[1] + (event.pos[1] - drag_start[1])
+                elif event.type == pygame.MOUSEWHEEL:
+                    mx, my = pygame.mouse.get_pos()
+                    factor = 1.12 if event.y > 0 else 0.89
+                    next_zoom = max(0.2, min(2.6, zoom * factor))
+                    cam_x = mx - ((mx - cam_x) / zoom) * next_zoom
+                    cam_y = my - ((my - cam_y) / zoom) * next_zoom
+                    zoom = next_zoom
 
-        if follow_agent:
-            sw, sh = screen.get_size()
-            target_x = sw * 0.5 - (render_x + 0.5) * TILE_SIZE * zoom
-            target_y = sh * 0.5 - (PAD_TOP + (render_y + 0.5) * TILE_SIZE) * zoom
-            cam_x += (target_x - cam_x) * 0.14
-            cam_y += (target_y - cam_y) * 0.14
+            keys = pygame.key.get_pressed()
+            if keys[pygame.K_w] or keys[pygame.K_UP]:
+                follow_agent = False
+                cam_y += 12.0
+            if keys[pygame.K_s] or keys[pygame.K_DOWN]:
+                follow_agent = False
+                cam_y -= 12.0
+            if keys[pygame.K_a] or keys[pygame.K_LEFT]:
+                follow_agent = False
+                cam_x += 12.0
+            if keys[pygame.K_d] or keys[pygame.K_RIGHT]:
+                follow_agent = False
+                cam_x -= 12.0
 
-        now_ms = pygame.time.get_ticks()
-        elapsed_think = (now_ms - think_start_ms) / 1000.0
-        if retry_banner:
-            live_status = retry_banner
-        elif is_thinking:
-            live_status = f"THINKING {elapsed_think:.1f}s"
-        else:
-            live_status = status_line
+            render_x += (cur_agent["x"] - render_x) * 0.22
+            render_y += (cur_agent["y"] - render_y) * 0.22
 
-        badge_alpha = 0
-        if event_badge is not None:
-            age_s = (now_ms - badge_start_ms) / 1000.0
-            if age_s < 1.8:
-                badge_alpha = 255
-            elif age_s < 2.8:
-                badge_alpha = int(255 * (1.0 - (age_s - 1.8)))
+            if follow_agent:
+                sw, sh = screen.get_size()
+                target_x = sw * 0.5 - (render_x + 0.5) * TILE_SIZE * zoom
+                target_y = sh * 0.5 - (PAD_TOP + (render_y + 0.5) * TILE_SIZE) * zoom
+                cam_x += (target_x - cam_x) * 0.14
+                cam_y += (target_y - cam_y) * 0.14
+
+            now_ms = pygame.time.get_ticks()
+            elapsed_think = (now_ms - think_start_ms) / 1000.0
+            if retry_banner:
+                live_status = retry_banner
+            elif is_thinking:
+                live_status = f"THINKING {elapsed_think:.1f}s"
             else:
-                event_badge = None
+                live_status = status_line
 
-        screen.fill((18, 26, 22))
-        _blit_viewport(screen, world_surf, cam_x, cam_y, zoom)
-        _draw_agent_overlay(
-            screen,
-            font,
-            cur_agent,
-            trail,
-            cam_x,
-            cam_y,
-            zoom,
-            render_x=render_x,
-            render_y=render_y,
-            thinking_sec=elapsed_think if is_thinking else None,
-            event_badge=event_badge,
-            badge_alpha=badge_alpha,
-        )
-        mini_rect = _draw_minimap(
-            screen, mini_surf, world_surf, cam_x, cam_y, zoom, agent=cur_agent, trail=trail
-        )
+            badge_alpha = 0
+            if event_badge is not None:
+                age_s = (now_ms - badge_start_ms) / 1000.0
+                if age_s < 1.8:
+                    badge_alpha = 255
+                elif age_s < 2.8:
+                    badge_alpha = int(255 * (1.0 - (age_s - 1.8)))
+                else:
+                    event_badge = None
 
-        # Compact top-left controls hint + clickable model switcher button
-        hint = f"{cfg.width}x{cfg.height} · seed {cfg.seed} · [F] Follow:{'ON' if follow_agent else 'OFF'} · [Space] Fit"
-        h_surf = font.render(hint, True, (215, 226, 219))
-        h_w = h_surf.get_width() + 18
-        h_bg = pygame.Surface((h_w, 28), pygame.SRCALPHA)
-        h_bg.fill((14, 20, 17, 210))
-        pygame.draw.rect(h_bg, (255, 255, 255, 32), h_bg.get_rect(), 1, border_radius=8)
-        screen.blit(h_bg, (14, 14))
-        screen.blit(h_surf, (23, 20))
+            screen.fill((18, 26, 22))
+            _blit_viewport(screen, world_surf, cam_x, cam_y, zoom)
+            _draw_agent_overlay(
+                screen,
+                font,
+                cur_agent,
+                trail,
+                cam_x,
+                cam_y,
+                zoom,
+                render_x=render_x,
+                render_y=render_y,
+                thinking_sec=elapsed_think if is_thinking else None,
+                event_badge=event_badge,
+                badge_alpha=badge_alpha,
+            )
+            mini_rect = _draw_minimap(
+                screen, mini_surf, world_surf, cam_x, cam_y, zoom, agent=cur_agent, trail=trail
+            )
 
-        m_label = f"[M] Model: {policy.model} ▾"
-        m_surf = font.render(m_label, True, (144, 226, 162))
-        m_w = m_surf.get_width() + 18
-        m_x = 14 + h_w + 8
-        m_bg = pygame.Surface((m_w, 28), pygame.SRCALPHA)
-        m_bg.fill((18, 32, 24, 224))
-        pygame.draw.rect(m_bg, (130, 210, 148, 150), m_bg.get_rect(), 1, border_radius=8)
-        screen.blit(m_bg, (m_x, 14))
-        screen.blit(m_surf, (m_x + 9, 20))
-        model_btn_rect = pygame.Rect(m_x, 14, m_w, 28)
+            # Compact top-left controls hint + clickable model switcher button
+            hint = f"{cfg.width}x{cfg.height} · seed {cfg.seed} · [F] Follow:{'ON' if follow_agent else 'OFF'} · [Space] Fit"
+            h_surf = font.render(hint, True, (215, 226, 219))
+            h_w = h_surf.get_width() + 18
+            h_bg = pygame.Surface((h_w, 28), pygame.SRCALPHA)
+            h_bg.fill((14, 20, 17, 210))
+            pygame.draw.rect(h_bg, (255, 255, 255, 32), h_bg.get_rect(), 1, border_radius=8)
+            screen.blit(h_bg, (14, 14))
+            screen.blit(h_surf, (23, 20))
 
-        if has_error:
-            r_surf = font.render("[R] Retry", True, (255, 226, 146))
-            r_w = r_surf.get_width() + 18
-            r_x = m_x + m_w + 8
-            r_bg = pygame.Surface((r_w, 28), pygame.SRCALPHA)
-            r_bg.fill((48, 34, 18, 232))
-            pygame.draw.rect(r_bg, (242, 192, 92, 190), r_bg.get_rect(), 1, border_radius=8)
-            screen.blit(r_bg, (r_x, 14))
-            screen.blit(r_surf, (r_x + 9, 20))
-            retry_btn_rect = pygame.Rect(r_x, 14, r_w, 28)
-        else:
-            retry_btn_rect = pygame.Rect(0, 0, 0, 0)
+            m_label = f"[M] Model: {policy.model} ▾"
+            m_surf = font.render(m_label, True, (144, 226, 162))
+            m_w = m_surf.get_width() + 18
+            m_x = 14 + h_w + 8
+            m_bg = pygame.Surface((m_w, 28), pygame.SRCALPHA)
+            m_bg.fill((18, 32, 24, 224))
+            pygame.draw.rect(m_bg, (130, 210, 148, 150), m_bg.get_rect(), 1, border_radius=8)
+            screen.blit(m_bg, (m_x, 14))
+            screen.blit(m_surf, (m_x + 9, 20))
+            model_btn_rect = pygame.Rect(m_x, 14, m_w, 28)
 
-        _draw_agent_panel(
-            screen,
-            font,
-            cur_agent,
-            tick=cur_tick,
-            max_ticks=steps,
-            model=policy.model,
-            status_line=live_status,
-            action=cur_action,
-            outcome=cur_outcome,
-            reasoning=cur_reasoning,
-            latency_ms=cur_latency,
-        )
+            if has_error:
+                r_surf = font.render("[R] Retry", True, (255, 226, 146))
+                r_w = r_surf.get_width() + 18
+                r_x = m_x + m_w + 8
+                r_bg = pygame.Surface((r_w, 28), pygame.SRCALPHA)
+                r_bg.fill((48, 34, 18, 232))
+                pygame.draw.rect(r_bg, (242, 192, 92, 190), r_bg.get_rect(), 1, border_radius=8)
+                screen.blit(r_bg, (r_x, 14))
+                screen.blit(r_surf, (r_x + 9, 20))
+                retry_btn_rect = pygame.Rect(r_x, 14, r_w, 28)
+            else:
+                retry_btn_rect = pygame.Rect(0, 0, 0, 0)
 
-        pygame.display.flip()
-        clock.tick(60)
+            _draw_agent_panel(
+                screen,
+                font,
+                cur_agent,
+                tick=cur_tick,
+                max_ticks=steps,
+                model=policy.model,
+                status_line=live_status,
+                action=cur_action,
+                outcome=cur_outcome,
+                reasoning=cur_reasoning,
+                latency_ms=cur_latency,
+            )
+
+            pygame.display.flip()
+            clock.tick(60)
 
     stop_event.set()
+    if cur_interrupt is not None:
+        cur_interrupt.set()
     pygame.quit()
 
 

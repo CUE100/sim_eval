@@ -51,6 +51,7 @@ class AgentState:
     berries: int = 0
     vision_radius: int = 7
     recent_events: list[str] = field(default_factory=list)
+    recent_positions: list[list[int]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,6 +64,7 @@ class AgentState:
             "hydration": round(self.hydration, 2),
             "berries": self.berries,
             "vision_radius": self.vision_radius,
+            "recent_positions": list(self.recent_positions[-10:]),
             "recent_events": list(self.recent_events[-6:]),
         }
 
@@ -139,6 +141,8 @@ class SimulationEngine:
         self.world = world
         self.agent = agent
         self.depleted_bushes: set[tuple[int, int]] = set()
+        if not self.agent.recent_positions:
+            self.agent.recent_positions.append([self.agent.x, self.agent.y])
         self._sync_world_agents()
 
     def _sync_world_agents(self) -> None:
@@ -228,6 +232,35 @@ class SimulationEngine:
                     "move_cost": t.move_cost,
                 }
 
+        # Build compact 11x11 LOS-filtered local map centered on the agent (north=up, east=right)
+        map_r = min(5, r)
+        local_map: list[str] = []
+        for dy in range(-map_r, map_r + 1):
+            row_chars: list[str] = []
+            for dx in range(-map_r, map_r + 1):
+                if dx == 0 and dy == 0:
+                    row_chars.append("@")
+                    continue
+                nx, ny = self.agent.x + dx, self.agent.y + dy
+                if not self.world.in_bounds(nx, ny):
+                    row_chars.append("X")
+                    continue
+                if dx * dx + dy * dy > r * r or not _has_line_of_sight(self.world, self.agent.x, self.agent.y, nx, ny):
+                    row_chars.append("?")
+                    continue
+                t = self.world.tile_at(nx, ny)
+                if t.terrain in (TerrainType.SHALLOW_WATER, TerrainType.DEEP_WATER):
+                    row_chars.append("~")
+                elif t.feature is FeatureType.BERRY_BUSH and (nx, ny) not in self.depleted_bushes:
+                    row_chars.append("B")
+                elif not t.walkable:
+                    row_chars.append("#")
+                elif t.terrain is TerrainType.DIRT_PATH:
+                    row_chars.append("=")
+                else:
+                    row_chars.append(".")
+            local_map.append("".join(row_chars))
+
         current_tile = self.world.tile_at(self.agent.x, self.agent.y)
         return {
             "tick": self.world.tick,
@@ -242,13 +275,15 @@ class SimulationEngine:
                 "water": nearest_water,
                 "berry_bush": nearest_berries,
             },
+            "local_map_legend": "@=you .=walkable ==path ~=water #=obstacle B=berry_bush ?=occluded X=edge (north=up, east=right)",
+            "local_map": local_map,
             "current_tile": {
                 "terrain": current_tile.terrain.value,
                 "elevation": round(current_tile.elevation, 3),
                 "moisture": round(current_tile.moisture, 3),
             },
             "adjacent": cardinals,
-            "notable_visible": notable_nearby[:20],
+            "notable_visible": notable_nearby[:16],
             "visible_tile_count": visible_count,
             "valid_actions": [a.value for a in ActionType],
         }
@@ -286,6 +321,7 @@ class SimulationEngine:
                     self.agent.x = nx
                     self.agent.y = ny
                     self.agent.energy = max(0.0, self.agent.energy - 1.0 * cost)
+                    self.agent.recent_positions.append([nx, ny])
                     success = True
                     outcome = f"moved_to_({nx},{ny})_{target.terrain.value}"
 
