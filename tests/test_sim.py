@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from city_eval.sim.agent import ActionType, AgentState, SimulationEngine, find_spawn_position
-from city_eval.sim.gemini_policy import PolicyDecision
+from city_eval.sim.gemini_policy import AVAILABLE_MODELS, GeminiPolicy, PolicyDecision
 from city_eval.sim.logger import TrajectoryLogger, load_trajectory
 from city_eval.world.generator import generate_world
 from city_eval.world.types import FeatureType, TerrainType, WorldConfig
@@ -132,6 +132,16 @@ class SimulationEngineTests(unittest.TestCase):
             self.assertEqual(header["world"]["config"]["seed"], 42)
             self.assertEqual(len(steps), 1)
             self.assertEqual(steps[0]["result"]["action"], ActionType.REST.value)
+
+    def test_policy_model_switching(self) -> None:
+        policy = GeminiPolicy(model=AVAILABLE_MODELS[0], api_key="dummy-test-key")
+        self.assertEqual(policy.model, AVAILABLE_MODELS[0])
+        nxt = policy.cycle_model(1)
+        self.assertEqual(nxt, AVAILABLE_MODELS[1])
+        prev = policy.cycle_model(-1)
+        self.assertEqual(prev, AVAILABLE_MODELS[0])
+        policy.set_model("gemini-4-hydrogen")
+        self.assertEqual(policy.model, "gemini-4-hydrogen")
 
 
 if __name__ == "__main__":

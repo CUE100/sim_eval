@@ -24,6 +24,14 @@ def _build_ssl_context() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
+AVAILABLE_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+)
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 
@@ -112,6 +120,19 @@ class GeminiPolicy:
         self.thinking_level = thinking_level
         self.timeout_s = timeout_s
 
+    def set_model(self, model: str) -> str:
+        self.model = model
+        return self.model
+
+    def cycle_model(self, step: int = 1) -> str:
+        models = list(AVAILABLE_MODELS)
+        if self.model in models:
+            idx = (models.index(self.model) + step) % len(models)
+            self.model = models[idx]
+        else:
+            self.model = models[0]
+        return self.model
+
     def decide(
         self,
         observation: dict[str, Any],
@@ -119,7 +140,8 @@ class GeminiPolicy:
         on_retry: Any | None = None,
     ) -> PolicyDecision:
         """Query the live Gemini model for the next action. Never fabricates fallback decisions."""
-        url = f"{GEMINI_API_BASE}/{self.model}:generateContent"
+        model_name = self.model
+        url = f"{GEMINI_API_BASE}/{model_name}:generateContent"
         gen_cfg: dict[str, Any] = {
             "temperature": self.temperature,
             "responseMimeType": "application/json",
@@ -210,7 +232,7 @@ class GeminiPolicy:
             action = str(parsed["action"])
             reasoning = str(parsed.get("reasoning", "")).strip()
             return PolicyDecision(
-                model=self.model,
+                model=model_name,
                 action=action,
                 reasoning=reasoning,
                 latency_ms=latency_ms,
@@ -221,7 +243,7 @@ class GeminiPolicy:
             )
         except Exception as exc:  # noqa: BLE001
             return PolicyDecision(
-                model=self.model,
+                model=model_name,
                 action="invalid_json_response",
                 reasoning="",
                 latency_ms=latency_ms,

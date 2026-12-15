@@ -788,6 +788,7 @@ def launch_live_run_window(
     drag_start = (0, 0)
     cam_start = (cam_x, cam_y)
     mini_rect = pygame.Rect(0, 0, 0, 0)
+    model_btn_rect = pygame.Rect(0, 0, 0, 0)
 
     trail: list[tuple[int, int]] = [(cur_agent["x"], cur_agent["y"])]
     cur_tick = 0
@@ -802,6 +803,14 @@ def launch_live_run_window(
     event_badge: tuple[str, tuple[int, int, int]] | None = None
     badge_start_ms = 0
     status_line = "LIVE"
+
+    def switch_model(step: int = 1) -> None:
+        nonlocal cur_outcome
+        new_model = policy.cycle_model(step)
+        pygame.display.set_caption(f"city_eval — Live Run ({new_model}, {cfg.width}x{cfg.height}, seed {cfg.seed})")
+        cur_outcome = f"model switched -> {new_model}"
+        if has_error:
+            retry_event.set()
 
     running = True
     while running:
@@ -837,7 +846,7 @@ def launch_live_run_window(
                 has_error = False
                 is_thinking = True
                 think_start_ms = pygame.time.get_ticks()
-                cur_outcome = "retrying Gemini API..."
+                cur_outcome = f"retrying with {policy.model}..."
             elif msg["type"] == "done":
                 is_thinking = False
                 retry_banner = None
@@ -846,9 +855,9 @@ def launch_live_run_window(
                 is_thinking = False
                 retry_banner = None
                 has_error = True
-                status_line = "API ERROR [Press R to Retry]"
+                status_line = "API ERROR [R Retry / M Switch Model]"
                 cur_outcome = msg["error"]
-                cur_reasoning = "Temporary API error. Press [R] to retry from this tick."
+                cur_reasoning = "Press [R] to retry or [M] to switch models and resume."
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
@@ -856,6 +865,9 @@ def launch_live_run_window(
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_r and has_error:
                     retry_event.set()
+                elif event.key == pygame.K_m:
+                    mods = pygame.key.get_mods()
+                    switch_model(-1 if (mods & pygame.KMOD_SHIFT) else 1)
                 elif event.key == pygame.K_f:
                     follow_agent = not follow_agent
                 elif event.key == pygame.K_SPACE:
@@ -866,7 +878,9 @@ def launch_live_run_window(
                     cam_x = (sw - ww * zoom) * 0.5
                     cam_y = (sh - wh * zoom) * 0.5
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                if mini_rect.collidepoint(event.pos):
+                if model_btn_rect.collidepoint(event.pos):
+                    switch_model(1)
+                elif mini_rect.collidepoint(event.pos):
                     follow_agent = False
                     ww, wh = world_surf.get_size()
                     sw, sh = screen.get_size()
@@ -955,14 +969,26 @@ def launch_live_run_window(
             screen, mini_surf, world_surf, cam_x, cam_y, zoom, agent=cur_agent, trail=trail
         )
 
-        # Compact top-left controls hint
-        hint = f"{cfg.width}x{cfg.height} · seed {cfg.seed} · [F] Follow:{'ON' if follow_agent else 'OFF'} · [Space] Fit · Click minimap"
+        # Compact top-left controls hint + clickable model switcher button
+        hint = f"{cfg.width}x{cfg.height} · seed {cfg.seed} · [F] Follow:{'ON' if follow_agent else 'OFF'} · [Space] Fit"
         h_surf = font.render(hint, True, (215, 226, 219))
-        h_bg = pygame.Surface((h_surf.get_width() + 18, 28), pygame.SRCALPHA)
+        h_w = h_surf.get_width() + 18
+        h_bg = pygame.Surface((h_w, 28), pygame.SRCALPHA)
         h_bg.fill((14, 20, 17, 210))
         pygame.draw.rect(h_bg, (255, 255, 255, 32), h_bg.get_rect(), 1, border_radius=8)
         screen.blit(h_bg, (14, 14))
         screen.blit(h_surf, (23, 20))
+
+        m_label = f"[M] Model: {policy.model} ▾"
+        m_surf = font.render(m_label, True, (144, 226, 162))
+        m_w = m_surf.get_width() + 18
+        m_x = 14 + h_w + 8
+        m_bg = pygame.Surface((m_w, 28), pygame.SRCALPHA)
+        m_bg.fill((18, 32, 24, 224))
+        pygame.draw.rect(m_bg, (130, 210, 148, 150), m_bg.get_rect(), 1, border_radius=8)
+        screen.blit(m_bg, (m_x, 14))
+        screen.blit(m_surf, (m_x + 9, 20))
+        model_btn_rect = pygame.Rect(m_x, 14, m_w, 28)
 
         _draw_agent_panel(
             screen,
@@ -1081,10 +1107,12 @@ def launch_replay_window(log_path: Path) -> None:
         ]
         if idx == 0:
             cur_agent = init_agent
+            step_model = model
             action, outcome, reasoning, latency = "init", "spawned", "Initial state before tick 1.", None
         else:
             st = steps[idx - 1]
             cur_agent = st["result"]["agent_after"]
+            step_model = st["decision"].get("model", model)
             action = st["decision"]["action"]
             outcome = st["result"]["outcome"]
             reasoning = st["decision"]["reasoning"]
@@ -1118,7 +1146,7 @@ def launch_replay_window(log_path: Path) -> None:
             cur_agent,
             tick=idx,
             max_ticks=len(steps),
-            model=model,
+            model=step_model,
             status_line="PLAYING [Space/Left/Right]" if playing else "PAUSED [Space/Left/Right]",
             action=action,
             outcome=outcome,

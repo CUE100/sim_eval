@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from city_eval.sim.agent import AgentState, SimulationEngine, find_spawn_position
-from city_eval.sim.gemini_policy import DEFAULT_MODEL, GeminiPolicy
+from city_eval.sim.gemini_policy import AVAILABLE_MODELS, DEFAULT_MODEL, GeminiPolicy
 from city_eval.sim.logger import TrajectoryLogger
 from city_eval.viewer.window import launch_live_run_window, launch_replay_window, launch_window
 from city_eval.world.generator import generate_world
@@ -37,10 +37,17 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--width", type=int, default=128, help="World width in tiles.")
     run_cmd.add_argument("--height", type=int, default=96, help="World height in tiles.")
     run_cmd.add_argument("--steps", type=int, default=15, help="Number of real LLM ticks to execute.")
-    run_cmd.add_argument("--model", type=str, default=DEFAULT_MODEL, help="Gemini model name.")
+    run_cmd.add_argument(
+        "--model",
+        type=str,
+        default=DEFAULT_MODEL,
+        help=f"Gemini model name (presets: {', '.join(AVAILABLE_MODELS)}).",
+    )
     run_cmd.add_argument("--goal", type=str, default=DEFAULT_GOAL, help="Agent objective.")
     run_cmd.add_argument("--headless", action="store_true", help="Run headless in terminal (no window).")
     run_cmd.add_argument("--out", type=Path, default=None, help="Output JSONL trajectory log path.")
+
+    subparsers.add_parser("models", help="List available Gemini model presets.")
 
     replay_cmd = subparsers.add_parser("replay", help="Replay a recorded JSONL trajectory in 2.5D.")
     replay_cmd.add_argument("--log", type=Path, required=True, help="Path to recorded JSONL trajectory.")
@@ -69,6 +76,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "view":
         launch_window(WorldConfig(width=args.width, height=args.height, seed=args.seed))
+        return 0
+
+    if args.command == "models":
+        for m in AVAILABLE_MODELS:
+            tag = " (default)" if m == DEFAULT_MODEL else ""
+            print(f"{m}{tag}")
         return 0
 
     if args.command == "replay":
