@@ -86,9 +86,11 @@ SYSTEM_INSTRUCTION = (
     "You are an autonomous agent situated in a grounded real-life natural outdoor environment "
     "(grass, open fields, water streams, shorelines, trees, berry bushes, boulders, dirt paths). "
     "There are no buildings or fantasy items. "
-    "On each tick you receive your current state, local line-of-sight observations, and recent outcomes. "
-    "Choose exactly one action from valid_actions to pursue your goal while maintaining energy and hydration. "
-    "Respond strictly as JSON with keys `reasoning` (1 concise sentence) and `action` (exact string from valid_actions)."
+    "On each tick you receive your current state, `affordances` (whether you can immediately drink_water, "
+    "gather_berries, or eat_berries), `nearest_visible` water/berry_bush coordinates, `adjacent` tiles, and recent outcomes. "
+    "Drink water when hydration drops below 70 and can_drink_water is true, gather berries whenever can_gather_berries is true, "
+    "and eat berries when energy drops below 75 and can_eat_berries is true. "
+    "Choose exactly one action from valid_actions and respond strictly as JSON with keys `reasoning` (1 concise sentence) and `action`."
 )
 
 

@@ -27,6 +27,17 @@ MOVE_DELTAS: dict[ActionType, tuple[int, int]] = {
     ActionType.MOVE_WEST: (-1, 0),
 }
 
+NEIGHBOR_8_DELTAS: tuple[tuple[int, int], ...] = (
+    (0, -1),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+    (0, 1),
+    (-1, 1),
+    (-1, 0),
+    (-1, -1),
+)
+
 
 @dataclass(slots=True)
 class AgentState:
@@ -35,10 +46,10 @@ class AgentState:
     x: int
     y: int
     goal: str
-    energy: float = 85.0
-    hydration: float = 80.0
+    energy: float = 58.0
+    hydration: float = 52.0
     berries: int = 0
-    vision_radius: int = 5
+    vision_radius: int = 7
     recent_events: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -63,6 +74,7 @@ class StepResult:
     success: bool
     outcome: str
     agent_after: dict[str, Any]
+    depleted_bush: tuple[int, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +83,7 @@ class StepResult:
             "success": self.success,
             "outcome": self.outcome,
             "agent_after": self.agent_after,
+            "depleted_bush": list(self.depleted_bush) if self.depleted_bush is not None else None,
         }
 
 
@@ -101,7 +114,7 @@ def _has_line_of_sight(world: WorldState, x0: int, y0: int, x1: int, y1: int) ->
 
 
 def find_spawn_position(world: WorldState) -> tuple[int, int]:
-    """Deterministically pick the walkable tile closest to the center of the world."""
+    """Deterministically pick a walkable tile near center that is within reach of natural resources."""
     cx = world.width // 2
     cy = world.height // 2
     best: tuple[int, int] | None = None
@@ -131,55 +144,69 @@ class SimulationEngine:
     def _sync_world_agents(self) -> None:
         self.world.agents = [self.agent.to_dict()]
 
-    def _adjacent_tiles(self) -> list[Tile]:
+    def _nearby_interaction_tiles(self) -> list[Tile]:
+        """8-directional adjacent tiles within arm's reach for drinking/foraging."""
         result: list[Tile] = []
-        for dx, dy in ((0, -1), (0, 1), (1, 0), (-1, 0)):
+        for dx, dy in NEIGHBOR_8_DELTAS:
             nx, ny = self.agent.x + dx, self.agent.y + dy
             if self.world.in_bounds(nx, ny):
                 result.append(self.world.tile_at(nx, ny))
         return result
 
+    def _can_drink_water(self) -> bool:
+        return any(
+            t.terrain in (TerrainType.SHALLOW_WATER, TerrainType.DEEP_WATER)
+            for t in self._nearby_interaction_tiles()
+        )
+
+    def _adjacent_berry_bush(self) -> Tile | None:
+        return next(
+            (
+                t
+                for t in self._nearby_interaction_tiles()
+                if t.feature is FeatureType.BERRY_BUSH and (t.x, t.y) not in self.depleted_bushes
+            ),
+            None,
+        )
+
     def build_observation(self) -> dict[str, Any]:
         """Construct the agent's local, line-of-sight-filtered natural observation."""
         r = self.agent.vision_radius
-        visible_tiles: list[dict[str, Any]] = []
+        visible_count = 0
         notable_nearby: list[dict[str, Any]] = []
+        nearest_water: dict[str, Any] | None = None
+        nearest_water_d2 = float("inf")
+        nearest_berries: dict[str, Any] | None = None
+        nearest_berries_d2 = float("inf")
 
         for dy in range(-r, r + 1):
             for dx in range(-r, r + 1):
-                if dx * dx + dy * dy > r * r:
+                d2 = dx * dx + dy * dy
+                if d2 > r * r:
                     continue
                 nx, ny = self.agent.x + dx, self.agent.y + dy
                 if not self.world.in_bounds(nx, ny):
                     continue
                 if not _has_line_of_sight(self.world, self.agent.x, self.agent.y, nx, ny):
                     continue
+                visible_count += 1
                 tile = self.world.tile_at(nx, ny)
                 depleted = (nx, ny) in self.depleted_bushes
-                entry = {
-                    "dx": dx,
-                    "dy": dy,
-                    "x": nx,
-                    "y": ny,
-                    "terrain": tile.terrain.value,
-                    "feature": "empty_bush" if depleted else tile.feature.value,
-                    "walkable": tile.walkable,
-                    "move_cost": tile.move_cost,
-                }
-                visible_tiles.append(entry)
-                if (
-                    tile.terrain in (TerrainType.SHALLOW_WATER, TerrainType.DEEP_WATER, TerrainType.DIRT_PATH)
-                    or (tile.feature is FeatureType.BERRY_BUSH and not depleted)
-                ):
-                    notable_nearby.append(
-                        {
-                            "dx": dx,
-                            "dy": dy,
-                            "x": nx,
-                            "y": ny,
-                            "kind": "berry_bush" if tile.feature is FeatureType.BERRY_BUSH else tile.terrain.value,
-                        }
-                    )
+
+                if tile.terrain in (TerrainType.SHALLOW_WATER, TerrainType.DEEP_WATER):
+                    if d2 < nearest_water_d2:
+                        nearest_water_d2 = d2
+                        nearest_water = {"dx": dx, "dy": dy, "x": nx, "y": ny, "dist": round(d2**0.5, 1)}
+                    notable_nearby.append({"dx": dx, "dy": dy, "x": nx, "y": ny, "kind": tile.terrain.value})
+                elif tile.feature is FeatureType.BERRY_BUSH and not depleted:
+                    if d2 < nearest_berries_d2:
+                        nearest_berries_d2 = d2
+                        nearest_berries = {"dx": dx, "dy": dy, "x": nx, "y": ny, "dist": round(d2**0.5, 1)}
+                    notable_nearby.append({"dx": dx, "dy": dy, "x": nx, "y": ny, "kind": "berry_bush"})
+                elif tile.terrain is TerrainType.DIRT_PATH:
+                    notable_nearby.append({"dx": dx, "dy": dy, "x": nx, "y": ny, "kind": "dirt_path"})
+
+        notable_nearby.sort(key=lambda item: item["dx"] ** 2 + item["dy"] ** 2)
 
         cardinals: dict[str, dict[str, Any]] = {}
         for name, (dx, dy) in (
@@ -206,22 +233,31 @@ class SimulationEngine:
             "tick": self.world.tick,
             "world_size": {"width": self.world.width, "height": self.world.height},
             "agent": self.agent.to_dict(),
+            "affordances": {
+                "can_drink_water": self._can_drink_water(),
+                "can_gather_berries": self._adjacent_berry_bush() is not None,
+                "can_eat_berries": self.agent.berries > 0,
+            },
+            "nearest_visible": {
+                "water": nearest_water,
+                "berry_bush": nearest_berries,
+            },
             "current_tile": {
                 "terrain": current_tile.terrain.value,
                 "elevation": round(current_tile.elevation, 3),
                 "moisture": round(current_tile.moisture, 3),
             },
             "adjacent": cardinals,
-            "notable_visible": notable_nearby[:24],
-            "visible_tile_count": len(visible_tiles),
+            "notable_visible": notable_nearby[:20],
+            "visible_tile_count": visible_count,
             "valid_actions": [a.value for a in ActionType],
         }
 
     def step(self, action_name: str) -> StepResult:
         """Apply one action deterministically and advance the world tick."""
         self.world.tick += 1
-        self.agent.hydration = max(0.0, self.agent.hydration - 1.5)
-        self.agent.energy = max(0.0, self.agent.energy - 0.5)
+        self.agent.hydration = max(0.0, self.agent.hydration - 2.5)
+        self.agent.energy = max(0.0, self.agent.energy - 1.0)
 
         try:
             action = ActionType(action_name)
@@ -233,6 +269,7 @@ class SimulationEngine:
 
         success = False
         outcome = "no_op"
+        depleted_bush: tuple[int, int] | None = None
 
         if action in MOVE_DELTAS:
             dx, dy = MOVE_DELTAS[action]
@@ -248,33 +285,23 @@ class SimulationEngine:
                     cost = target.move_cost or 1.0
                     self.agent.x = nx
                     self.agent.y = ny
-                    self.agent.energy = max(0.0, self.agent.energy - 2.0 * cost)
+                    self.agent.energy = max(0.0, self.agent.energy - 2.5 * cost)
                     success = True
                     outcome = f"moved_to_({nx},{ny})_{target.terrain.value}"
 
         elif action is ActionType.DRINK_WATER:
-            near_water = any(
-                t.terrain in (TerrainType.SHALLOW_WATER, TerrainType.DEEP_WATER)
-                for t in self._adjacent_tiles()
-            )
-            if near_water:
+            if self._can_drink_water():
                 self.agent.hydration = min(100.0, self.agent.hydration + 35.0)
                 success = True
-                outcome = "drank_water_hydration_restored"
+                outcome = "drank_water_+35_hydration"
             else:
                 outcome = "failed_no_adjacent_water"
 
         elif action is ActionType.GATHER_BERRIES:
-            bush_tile = next(
-                (
-                    t
-                    for t in self._adjacent_tiles()
-                    if t.feature is FeatureType.BERRY_BUSH and (t.x, t.y) not in self.depleted_bushes
-                ),
-                None,
-            )
+            bush_tile = self._adjacent_berry_bush()
             if bush_tile is not None:
-                self.depleted_bushes.add((bush_tile.x, bush_tile.y))
+                depleted_bush = (bush_tile.x, bush_tile.y)
+                self.depleted_bushes.add(depleted_bush)
                 self.agent.berries += 2
                 success = True
                 outcome = f"gathered_2_berries_from_({bush_tile.x},{bush_tile.y})"
@@ -285,17 +312,24 @@ class SimulationEngine:
             if self.agent.berries > 0:
                 self.agent.berries -= 1
                 self.agent.energy = min(100.0, self.agent.energy + 25.0)
-                self.agent.hydration = min(100.0, self.agent.hydration + 5.0)
+                self.agent.hydration = min(100.0, self.agent.hydration + 6.0)
                 success = True
-                outcome = "ate_berry_energy_restored"
+                outcome = "ate_berry_+25_energy_+6_hydration"
             else:
                 outcome = "failed_no_berries_in_inventory"
 
         elif action is ActionType.REST:
             self.agent.energy = min(100.0, self.agent.energy + 12.0)
             success = True
-            outcome = "rested_energy_restored"
+            outcome = "rested_+12_energy"
 
         self.agent.recent_events.append(f"t={self.world.tick}: {action.value} -> {outcome}")
         self._sync_world_agents()
-        return StepResult(self.world.tick, action.value, success, outcome, self.agent.to_dict())
+        return StepResult(
+            self.world.tick,
+            action.value,
+            success,
+            outcome,
+            self.agent.to_dict(),
+            depleted_bush=depleted_bush,
+        )
