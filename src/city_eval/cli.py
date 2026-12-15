@@ -29,13 +29,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     view_cmd = subparsers.add_parser("view", help="Open the native 2.5D desktop window.")
     view_cmd.add_argument("--seed", type=int, default=42, help="Deterministic world seed.")
-    view_cmd.add_argument("--width", type=int, default=48, help="World width in tiles.")
-    view_cmd.add_argument("--height", type=int, default=36, help="World height in tiles.")
+    view_cmd.add_argument("--width", type=int, default=128, help="World width in tiles.")
+    view_cmd.add_argument("--height", type=int, default=96, help="World height in tiles.")
 
     run_cmd = subparsers.add_parser("run", help="Run a real live Gemini agent in the 2.5D world.")
     run_cmd.add_argument("--seed", type=int, default=42, help="Deterministic world seed.")
-    run_cmd.add_argument("--width", type=int, default=48, help="World width in tiles.")
-    run_cmd.add_argument("--height", type=int, default=36, help="World height in tiles.")
+    run_cmd.add_argument("--width", type=int, default=128, help="World width in tiles.")
+    run_cmd.add_argument("--height", type=int, default=96, help="World height in tiles.")
     run_cmd.add_argument("--steps", type=int, default=15, help="Number of real LLM ticks to execute.")
     run_cmd.add_argument("--model", type=str, default=DEFAULT_MODEL, help="Gemini model name.")
     run_cmd.add_argument("--goal", type=str, default=DEFAULT_GOAL, help="Agent objective.")
@@ -47,8 +47,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     export_cmd = subparsers.add_parser("export", help="Export a deterministic world snapshot to JSON.")
     export_cmd.add_argument("--seed", type=int, default=42, help="Deterministic world seed.")
-    export_cmd.add_argument("--width", type=int, default=48, help="World width in tiles.")
-    export_cmd.add_argument("--height", type=int, default=36, help="World height in tiles.")
+    export_cmd.add_argument("--width", type=int, default=128, help="World width in tiles.")
+    export_cmd.add_argument("--height", type=int, default=96, help="World height in tiles.")
     export_cmd.add_argument(
         "--out",
         type=Path,

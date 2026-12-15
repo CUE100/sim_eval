@@ -82,8 +82,8 @@ class Position:
 
 @dataclass(frozen=True, slots=True)
 class WorldConfig:
-    width: int = 48
-    height: int = 36
+    width: int = 128
+    height: int = 96
     seed: int = 42
     water_level: float = 0.28
     field_threshold: float = 0.56

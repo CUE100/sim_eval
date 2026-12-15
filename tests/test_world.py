@@ -54,7 +54,10 @@ class WorldGeneratorTests(unittest.TestCase):
         payload = world.to_dict()
         self.assertEqual(payload["tick"], 0)
         self.assertEqual(payload["agents"], [])
-        # Ensure clean JSON round-trip
+        self.assertEqual(world.width, 128)
+        self.assertEqual(world.height, 96)
+        summary = world.summary()
+        self.assertGreater(summary["walkable_ratio"], 0.40)
         encoded = json.dumps(payload)
         self.assertEqual(json.loads(encoded)["config"]["seed"], 42)
 

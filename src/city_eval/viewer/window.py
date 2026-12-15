@@ -1,4 +1,4 @@
-"""Native 2.5D desktop window viewer powered by pygame-ce (world, live Gemini run, and replay)."""
+"""Native 2.5D desktop window viewer powered by pygame-ce (scaled maps, minimap, live run & replay)."""
 
 from __future__ import annotations
 
@@ -285,6 +285,96 @@ def _draw_fallen_log(surf: Any, cx: int, cy: int) -> None:
     pygame.draw.ellipse(surf, (200, 167, 125), (cx + 8, cy - 3, 5, 8))
 
 
+def _blit_viewport(screen: Any, world_surf: Any, cam_x: float, cam_y: float, zoom: float) -> None:
+    """Viewport-cropped blit: scales only visible pixels for smooth 60 FPS on large maps."""
+    import pygame
+
+    sw, sh = screen.get_size()
+    ww, wh = world_surf.get_size()
+
+    src_x0 = max(0, int(math.floor(-cam_x / zoom)))
+    src_y0 = max(0, int(math.floor(-cam_y / zoom)))
+    src_x1 = min(ww, int(math.ceil((sw - cam_x) / zoom)))
+    src_y1 = min(wh, int(math.ceil((sh - cam_y) / zoom)))
+
+    if src_x1 <= src_x0 or src_y1 <= src_y0:
+        return
+
+    crop = world_surf.subsurface((src_x0, src_y0, src_x1 - src_x0, src_y1 - src_y0))
+    dst_x = int(round(cam_x + src_x0 * zoom))
+    dst_y = int(round(cam_y + src_y0 * zoom))
+    dst_w = max(1, int(round((src_x1 - src_x0) * zoom)))
+    dst_h = max(1, int(round((src_y1 - src_y0) * zoom)))
+
+    if abs(zoom - 1.0) < 1e-3:
+        screen.blit(crop, (dst_x, dst_y))
+    else:
+        scaled = pygame.transform.smoothscale(crop, (dst_w, dst_h))
+        screen.blit(scaled, (dst_x, dst_y))
+
+
+def _build_minimap(world_surf: Any, max_w: int = 216, max_h: int = 162) -> Any:
+    import pygame
+
+    ww, wh = world_surf.get_size()
+    scale = min(max_w / ww, max_h / wh)
+    return pygame.transform.smoothscale(world_surf, (max(1, int(ww * scale)), max(1, int(wh * scale))))
+
+
+def _draw_minimap(
+    screen: Any,
+    mini_surf: Any,
+    world_surf: Any,
+    cam_x: float,
+    cam_y: float,
+    zoom: float,
+    *,
+    agent: dict[str, Any] | None = None,
+    trail: list[tuple[int, int]] | None = None,
+) -> Any:
+    """Draw top-right minimap with camera viewport box and return its screen Rect."""
+    import pygame
+
+    mw, mh = mini_surf.get_size()
+    ww, wh = world_surf.get_size()
+    sw, sh = screen.get_size()
+    mx0 = sw - mw - 16
+    my0 = 16
+
+    frame = pygame.Surface((mw + 8, mh + 8), pygame.SRCALPHA)
+    frame.fill((14, 20, 17, 220))
+    pygame.draw.rect(frame, (255, 255, 255, 45), frame.get_rect(), 1, border_radius=6)
+    screen.blit(frame, (mx0 - 4, my0 - 4))
+    screen.blit(mini_surf, (mx0, my0))
+
+    sx = mw / ww
+    sy = mh / wh
+
+    if trail and len(trail) >= 2:
+        pts = [(int(mx0 + (tx + 0.5) * TILE_SIZE * sx), int(my0 + (PAD_TOP + (ty + 0.5) * TILE_SIZE) * sy)) for tx, ty in trail]
+        pygame.draw.lines(screen, (255, 226, 128), False, pts, 2)
+
+    if agent is not None:
+        ax = int(mx0 + (agent["x"] + 0.5) * TILE_SIZE * sx)
+        ay = int(my0 + (PAD_TOP + (agent["y"] + 0.5) * TILE_SIZE) * sy)
+        pygame.draw.circle(screen, (235, 92, 68), (ax, ay), 4)
+        pygame.draw.circle(screen, (255, 255, 255), (ax, ay), 4, 1)
+
+    vx0 = max(0.0, -cam_x / zoom) * sx
+    vy0 = max(0.0, -cam_y / zoom) * sy
+    vx1 = min(float(ww), (sw - cam_x) / zoom) * sx
+    vy1 = min(float(wh), (sh - cam_y) / zoom) * sy
+    if vx1 > vx0 and vy1 > vy0:
+        pygame.draw.rect(
+            screen,
+            (255, 255, 255),
+            (int(mx0 + vx0), int(my0 + vy0), max(4, int(vx1 - vx0)), max(4, int(vy1 - vy0))),
+            1,
+        )
+
+    return pygame.Rect(mx0, my0, mw, mh)
+
+
 def _wrap_text(text: str, max_chars: int = 58) -> list[str]:
     words = text.split()
     lines: list[str] = []
@@ -332,14 +422,12 @@ def _draw_agent_overlay(
     ax = int(cam_x + (rx + 0.5) * TILE_SIZE * zoom)
     ay = int(cam_y + (PAD_TOP + (ry + 0.5) * TILE_SIZE) * zoom)
 
-    # Vision radius subtle ring
     vr = int(agent.get("vision_radius", 5) * TILE_SIZE * zoom)
     ring_surf = pygame.Surface((vr * 2 + 4, vr * 2 + 4), pygame.SRCALPHA)
     pygame.draw.circle(ring_surf, (255, 245, 200, 26), (vr + 2, vr + 2), vr)
     pygame.draw.circle(ring_surf, (255, 245, 200, 95), (vr + 2, vr + 2), vr, 1)
     screen.blit(ring_surf, (ax - vr - 2, ay - vr - 2))
 
-    # Live pulsing ring while waiting on model API
     r = max(5, int(8 * zoom))
     if thinking_sec is not None:
         pulse = (math.sin(thinking_sec * 5.0) + 1.0) * 0.5
@@ -349,7 +437,6 @@ def _draw_agent_overlay(
         pygame.draw.circle(p_surf, (130, 220, 156, alpha), (pr + 2, pr + 2), pr, 2)
         screen.blit(p_surf, (ax - pr - 2, ay - int(r * 0.35) - pr - 2))
 
-    # 2.5D agent body + ground shadow
     pygame.draw.ellipse(screen, (0, 0, 0, 120), (ax - r, ay + int(r * 0.4), r * 2, max(4, int(r * 0.9))))
     pygame.draw.circle(screen, (230, 96, 68), (ax, ay - int(r * 0.35)), r)
     pygame.draw.circle(screen, (255, 255, 255), (ax, ay - int(r * 0.35)), r, 2)
@@ -386,12 +473,12 @@ def _draw_agent_panel(
         f"pos: ({agent['x']}, {agent['y']})  energy: {agent['energy']:.0f}  hydration: {agent['hydration']:.0f}  berries: {agent['berries']}",
         f"action: {clean_action}",
     ]
-    lines.extend(_wrap_text(f"outcome: {clean_outcome}", max_chars=54)[:2])
+    lines.extend(_wrap_text(f"outcome: {clean_outcome}", max_chars=58)[:2])
     if latency_ms is not None:
         lines.append(f"latency: {latency_ms:.0f} ms")
-    lines.extend(_wrap_text(f"thought: {clean_reasoning}", max_chars=54)[:3])
+    lines.extend(_wrap_text(f"thought: {clean_reasoning}", max_chars=58)[:3])
 
-    box_w = 530
+    box_w = 540
     box_h = 18 + len(lines) * 18
     panel = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
     panel.fill((14, 20, 17, 224))
@@ -412,35 +499,41 @@ def launch_window(config: WorldConfig | None = None) -> None:
     world = generate_world(cfg)
 
     pygame.init()
-    pygame.display.set_caption(f"city_eval — 2.5D Natural World (seed {cfg.seed})")
+    pygame.display.set_caption(f"city_eval — 2.5D Natural World ({cfg.width}x{cfg.height}, seed {cfg.seed})")
     screen = pygame.display.set_mode((1280, 820), pygame.RESIZABLE)
     clock = pygame.time.Clock()
     font = pygame.font.SysFont("Menlo", 13)
 
     show_grid = False
     world_surf = render_world_surface(world, show_grid=show_grid)
+    mini_surf = _build_minimap(world_surf)
 
     def fit_camera() -> tuple[float, float, float]:
         sw, sh = screen.get_size()
         ww, wh = world_surf.get_size()
-        z = max(0.45, min(1.5, min((sw - 64) / ww, (sh - 64) / wh)))
+        z = max(0.22, min(1.35, min((sw - 64) / ww, (sh - 64) / wh)))
         return (sw - ww * z) * 0.5, (sh - wh * z) * 0.5, z
 
-    cam_x, cam_y, zoom = fit_camera()
+    def center_closeup() -> tuple[float, float, float]:
+        sw, sh = screen.get_size()
+        ww, wh = world_surf.get_size()
+        z = 0.85 if max(world.width, world.height) >= 80 else min(1.35, min((sw - 64) / ww, (sh - 64) / wh))
+        return sw * 0.5 - (ww * 0.5) * z, sh * 0.5 - (wh * 0.5) * z, z
+
+    cam_x, cam_y, zoom = center_closeup()
     dragging = False
     drag_start = (0, 0)
     cam_start = (cam_x, cam_y)
-    cached_zoom = -1.0
-    scaled_surf: Any = None
+    mini_rect = pygame.Rect(0, 0, 0, 0)
 
     def rebuild_world(new_seed: int) -> None:
-        nonlocal cfg, world, world_surf, cached_zoom, cam_x, cam_y, zoom
+        nonlocal cfg, world, world_surf, mini_surf, cam_x, cam_y, zoom
         cfg = WorldConfig(width=cfg.width, height=cfg.height, seed=new_seed)
         world = generate_world(cfg)
         world_surf = render_world_surface(world, show_grid=show_grid)
-        cached_zoom = -1.0
-        cam_x, cam_y, zoom = fit_camera()
-        pygame.display.set_caption(f"city_eval — 2.5D Natural World (seed {cfg.seed})")
+        mini_surf = _build_minimap(world_surf)
+        cam_x, cam_y, zoom = center_closeup()
+        pygame.display.set_caption(f"city_eval — 2.5D Natural World ({cfg.width}x{cfg.height}, seed {cfg.seed})")
 
     running = True
     while running:
@@ -455,17 +548,25 @@ def launch_window(config: WorldConfig | None = None) -> None:
                 elif event.key == pygame.K_g:
                     show_grid = not show_grid
                     world_surf = render_world_surface(world, show_grid=show_grid)
-                    cached_zoom = -1.0
+                    mini_surf = _build_minimap(world_surf)
                 elif event.key == pygame.K_SPACE:
                     cam_x, cam_y, zoom = fit_camera()
                 elif event.key in (pygame.K_EQUALS, pygame.K_PLUS):
                     zoom = min(2.6, zoom * 1.15)
                 elif event.key == pygame.K_MINUS:
-                    zoom = max(0.35, zoom * 0.87)
+                    zoom = max(0.2, zoom * 0.87)
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                dragging = True
-                drag_start = event.pos
-                cam_start = (cam_x, cam_y)
+                if mini_rect.collidepoint(event.pos):
+                    ww, wh = world_surf.get_size()
+                    sw, sh = screen.get_size()
+                    rel_x = (event.pos[0] - mini_rect.x) / max(1, mini_rect.width)
+                    rel_y = (event.pos[1] - mini_rect.y) / max(1, mini_rect.height)
+                    cam_x = sw * 0.5 - rel_x * ww * zoom
+                    cam_y = sh * 0.5 - rel_y * wh * zoom
+                else:
+                    dragging = True
+                    drag_start = event.pos
+                    cam_start = (cam_x, cam_y)
             elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
                 dragging = False
             elif event.type == pygame.MOUSEMOTION and dragging:
@@ -474,48 +575,44 @@ def launch_window(config: WorldConfig | None = None) -> None:
             elif event.type == pygame.MOUSEWHEEL:
                 mx, my = pygame.mouse.get_pos()
                 factor = 1.12 if event.y > 0 else 0.89
-                next_zoom = max(0.35, min(2.6, zoom * factor))
+                next_zoom = max(0.2, min(2.6, zoom * factor))
                 cam_x = mx - ((mx - cam_x) / zoom) * next_zoom
                 cam_y = my - ((my - cam_y) / zoom) * next_zoom
                 zoom = next_zoom
 
         keys = pygame.key.get_pressed()
+        pan = 12.0
         if keys[pygame.K_w] or keys[pygame.K_UP]:
-            cam_y += 9.0
+            cam_y += pan
         if keys[pygame.K_s] or keys[pygame.K_DOWN]:
-            cam_y -= 9.0
+            cam_y -= pan
         if keys[pygame.K_a] or keys[pygame.K_LEFT]:
-            cam_x += 9.0
+            cam_x += pan
         if keys[pygame.K_d] or keys[pygame.K_RIGHT]:
-            cam_x -= 9.0
-
-        if abs(zoom - cached_zoom) > 1e-4 or scaled_surf is None:
-            ww, wh = world_surf.get_size()
-            scaled_surf = pygame.transform.smoothscale(
-                world_surf, (max(1, int(ww * zoom)), max(1, int(wh * zoom)))
-            )
-            cached_zoom = zoom
+            cam_x -= pan
 
         screen.fill((18, 26, 22))
-        screen.blit(scaled_surf, (int(cam_x), int(cam_y)))
+        _blit_viewport(screen, world_surf, cam_x, cam_y, zoom)
 
         mx, my = pygame.mouse.get_pos()
         wx = (mx - cam_x) / zoom
         wy = (my - cam_y) / zoom - PAD_TOP
         hovered = _tile_or_none(world, math.floor(wx / TILE_SIZE), math.floor(wy / TILE_SIZE))
 
-        if hovered is not None:
+        if hovered is not None and not mini_rect.collidepoint((mx, my)):
             hx = int(cam_x + hovered.x * TILE_SIZE * zoom)
             hy = int(cam_y + (PAD_TOP + hovered.y * TILE_SIZE) * zoom)
             hs = max(2, int(TILE_SIZE * zoom))
             pygame.draw.rect(screen, (255, 255, 255), (hx, hy, hs, hs), 2)
+
+        mini_rect = _draw_minimap(screen, mini_surf, world_surf, cam_x, cam_y, zoom)
 
         summary = world.summary()
         trees = summary["feature_counts"]["oak_tree"] + summary["feature_counts"]["pine_tree"]
         top_text = (
             f"city_eval  |  seed {cfg.seed}  |  {world.width}x{world.height}  |  "
             f"{int(summary['walkable_ratio'] * 100)}% walkable  |  {trees} trees  |  "
-            f"[R] Seed  [G] Grid  [Space] Reset  [WASD/Drag/Scroll]"
+            f"[R] Seed  [G] Grid  [Space] Fit  [WASD/Drag/Scroll]"
         )
         hud_surf = font.render(top_text, True, (230, 238, 232))
         hud_bg = pygame.Surface((hud_surf.get_width() + 20, 30), pygame.SRCALPHA)
@@ -595,26 +692,29 @@ def launch_live_run_window(
     thread.start()
 
     pygame.init()
-    pygame.display.set_caption(f"city_eval — Live Gemini Run ({policy.model}, seed {engine.world.config.seed})")
+    cfg = engine.world.config
+    pygame.display.set_caption(f"city_eval — Live Run ({policy.model}, {cfg.width}x{cfg.height}, seed {cfg.seed})")
     screen = pygame.display.set_mode((1280, 820), pygame.RESIZABLE)
     clock = pygame.time.Clock()
     font = pygame.font.SysFont("Menlo", 13)
 
     world_surf = render_world_surface(engine.world, show_grid=False)
-    sw, sh = screen.get_size()
-    ww, wh = world_surf.get_size()
-    zoom = max(0.45, min(1.5, min((sw - 64) / ww, (sh - 64) / wh)))
-    cam_x = (sw - ww * zoom) * 0.5
-    cam_y = (sh - wh * zoom) * 0.5
-    cached_zoom = -1.0
-    scaled_surf: Any = None
-    dragging = False
-    drag_start = (0, 0)
-    cam_start = (cam_x, cam_y)
+    mini_surf = _build_minimap(world_surf)
 
     cur_agent = engine.agent.to_dict()
     render_x = float(cur_agent["x"])
     render_y = float(cur_agent["y"])
+    zoom = 1.15
+    follow_agent = True
+    sw, sh = screen.get_size()
+    cam_x = sw * 0.5 - (render_x + 0.5) * TILE_SIZE * zoom
+    cam_y = sh * 0.5 - (PAD_TOP + (render_y + 0.5) * TILE_SIZE) * zoom
+
+    dragging = False
+    drag_start = (0, 0)
+    cam_start = (cam_x, cam_y)
+    mini_rect = pygame.Rect(0, 0, 0, 0)
+
     trail: list[tuple[int, int]] = [(cur_agent["x"], cur_agent["y"])]
     cur_tick = 0
     cur_action = "waiting..."
@@ -651,18 +751,33 @@ def launch_live_run_window(
                 cur_outcome = msg["error"]
                 cur_reasoning = "API call failed; check error details above."
 
-        render_x += (cur_agent["x"] - render_x) * 0.22
-        render_y += (cur_agent["y"] - render_y) * 0.22
-        elapsed_think = (pygame.time.get_ticks() - think_start_ms) / 1000.0
-        live_status = f"THINKING {elapsed_think:.1f}s" if is_thinking else status_line
-
         for event in pygame.event.get():
             if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
                 running = False
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_f:
+                    follow_agent = not follow_agent
+                elif event.key == pygame.K_SPACE:
+                    follow_agent = False
+                    sw, sh = screen.get_size()
+                    ww, wh = world_surf.get_size()
+                    zoom = max(0.22, min(1.35, min((sw - 64) / ww, (sh - 64) / wh)))
+                    cam_x = (sw - ww * zoom) * 0.5
+                    cam_y = (sh - wh * zoom) * 0.5
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                dragging = True
-                drag_start = event.pos
-                cam_start = (cam_x, cam_y)
+                if mini_rect.collidepoint(event.pos):
+                    follow_agent = False
+                    ww, wh = world_surf.get_size()
+                    sw, sh = screen.get_size()
+                    rel_x = (event.pos[0] - mini_rect.x) / max(1, mini_rect.width)
+                    rel_y = (event.pos[1] - mini_rect.y) / max(1, mini_rect.height)
+                    cam_x = sw * 0.5 - rel_x * ww * zoom
+                    cam_y = sh * 0.5 - rel_y * wh * zoom
+                else:
+                    follow_agent = False
+                    dragging = True
+                    drag_start = event.pos
+                    cam_start = (cam_x, cam_y)
             elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
                 dragging = False
             elif event.type == pygame.MOUSEMOTION and dragging:
@@ -671,29 +786,40 @@ def launch_live_run_window(
             elif event.type == pygame.MOUSEWHEEL:
                 mx, my = pygame.mouse.get_pos()
                 factor = 1.12 if event.y > 0 else 0.89
-                next_zoom = max(0.35, min(2.6, zoom * factor))
+                next_zoom = max(0.2, min(2.6, zoom * factor))
                 cam_x = mx - ((mx - cam_x) / zoom) * next_zoom
                 cam_y = my - ((my - cam_y) / zoom) * next_zoom
                 zoom = next_zoom
 
-        if abs(zoom - cached_zoom) > 1e-4 or scaled_surf is None:
-            scaled_surf = pygame.transform.smoothscale(
-                world_surf, (max(1, int(ww * zoom)), max(1, int(wh * zoom)))
-            )
-            cached_zoom = zoom
-
         keys = pygame.key.get_pressed()
         if keys[pygame.K_w] or keys[pygame.K_UP]:
-            cam_y += 9.0
+            follow_agent = False
+            cam_y += 12.0
         if keys[pygame.K_s] or keys[pygame.K_DOWN]:
-            cam_y -= 9.0
+            follow_agent = False
+            cam_y -= 12.0
         if keys[pygame.K_a] or keys[pygame.K_LEFT]:
-            cam_x += 9.0
+            follow_agent = False
+            cam_x += 12.0
         if keys[pygame.K_d] or keys[pygame.K_RIGHT]:
-            cam_x -= 9.0
+            follow_agent = False
+            cam_x -= 12.0
+
+        render_x += (cur_agent["x"] - render_x) * 0.22
+        render_y += (cur_agent["y"] - render_y) * 0.22
+
+        if follow_agent:
+            sw, sh = screen.get_size()
+            target_x = sw * 0.5 - (render_x + 0.5) * TILE_SIZE * zoom
+            target_y = sh * 0.5 - (PAD_TOP + (render_y + 0.5) * TILE_SIZE) * zoom
+            cam_x += (target_x - cam_x) * 0.14
+            cam_y += (target_y - cam_y) * 0.14
+
+        elapsed_think = (pygame.time.get_ticks() - think_start_ms) / 1000.0
+        live_status = f"THINKING {elapsed_think:.1f}s" if is_thinking else status_line
 
         screen.fill((18, 26, 22))
-        screen.blit(scaled_surf, (int(cam_x), int(cam_y)))
+        _blit_viewport(screen, world_surf, cam_x, cam_y, zoom)
         _draw_agent_overlay(
             screen,
             font,
@@ -706,6 +832,19 @@ def launch_live_run_window(
             render_y=render_y,
             thinking_sec=elapsed_think if is_thinking else None,
         )
+        mini_rect = _draw_minimap(
+            screen, mini_surf, world_surf, cam_x, cam_y, zoom, agent=cur_agent, trail=trail
+        )
+
+        # Compact top-left controls hint
+        hint = f"{cfg.width}x{cfg.height} · seed {cfg.seed} · [F] Follow:{'ON' if follow_agent else 'OFF'} · [Space] Fit · Click minimap"
+        h_surf = font.render(hint, True, (215, 226, 219))
+        h_bg = pygame.Surface((h_surf.get_width() + 18, 28), pygame.SRCALPHA)
+        h_bg.fill((14, 20, 17, 210))
+        pygame.draw.rect(h_bg, (255, 255, 255, 32), h_bg.get_rect(), 1, border_radius=8)
+        screen.blit(h_bg, (14, 14))
+        screen.blit(h_surf, (23, 20))
+
         _draw_agent_panel(
             screen,
             font,
@@ -754,13 +893,13 @@ def launch_replay_window(log_path: Path) -> None:
     font = pygame.font.SysFont("Menlo", 13)
 
     world_surf = render_world_surface(world, show_grid=False)
+    mini_surf = _build_minimap(world_surf)
+    zoom = 1.15
+    follow_agent = True
     sw, sh = screen.get_size()
-    ww, wh = world_surf.get_size()
-    zoom = max(0.45, min(1.5, min((sw - 64) / ww, (sh - 64) / wh)))
-    cam_x = (sw - ww * zoom) * 0.5
-    cam_y = (sh - wh * zoom) * 0.5
-    cached_zoom = -1.0
-    scaled_surf: Any = None
+    cam_x = sw * 0.5 - (init_agent["x"] + 0.5) * TILE_SIZE * zoom
+    cam_y = sh * 0.5 - (PAD_TOP + (init_agent["y"] + 0.5) * TILE_SIZE) * zoom
+    mini_rect = pygame.Rect(0, 0, 0, 0)
 
     idx = 0
     playing = True
@@ -775,23 +914,34 @@ def launch_replay_window(log_path: Path) -> None:
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_SPACE:
                     playing = not playing
+                elif event.key == pygame.K_f:
+                    follow_agent = not follow_agent
                 elif event.key == pygame.K_RIGHT:
                     playing = False
                     idx = min(len(steps), idx + 1)
                 elif event.key == pygame.K_LEFT:
                     playing = False
                     idx = max(0, idx - 1)
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and mini_rect.collidepoint(event.pos):
+                follow_agent = False
+                ww, wh = world_surf.get_size()
+                sw, sh = screen.get_size()
+                rel_x = (event.pos[0] - mini_rect.x) / max(1, mini_rect.width)
+                rel_y = (event.pos[1] - mini_rect.y) / max(1, mini_rect.height)
+                cam_x = sw * 0.5 - rel_x * ww * zoom
+                cam_y = sh * 0.5 - rel_y * wh * zoom
+            elif event.type == pygame.MOUSEWHEEL:
+                mx, my = pygame.mouse.get_pos()
+                factor = 1.12 if event.y > 0 else 0.89
+                next_zoom = max(0.2, min(2.6, zoom * factor))
+                cam_x = mx - ((mx - cam_x) / zoom) * next_zoom
+                cam_y = my - ((my - cam_y) / zoom) * next_zoom
+                zoom = next_zoom
 
         now = pygame.time.get_ticks()
         if playing and idx < len(steps) and now - last_step_ms >= step_interval_ms:
             idx += 1
             last_step_ms = now
-
-        if abs(zoom - cached_zoom) > 1e-4 or scaled_surf is None:
-            scaled_surf = pygame.transform.smoothscale(
-                world_surf, (max(1, int(ww * zoom)), max(1, int(wh * zoom)))
-            )
-            cached_zoom = zoom
 
         trail = [(init_agent["x"], init_agent["y"])] + [
             (s["result"]["agent_after"]["x"], s["result"]["agent_after"]["y"]) for s in steps[:idx]
@@ -807,9 +957,19 @@ def launch_replay_window(log_path: Path) -> None:
             reasoning = st["decision"]["reasoning"]
             latency = st["decision"].get("latency_ms")
 
+        if follow_agent:
+            sw, sh = screen.get_size()
+            target_x = sw * 0.5 - (cur_agent["x"] + 0.5) * TILE_SIZE * zoom
+            target_y = sh * 0.5 - (PAD_TOP + (cur_agent["y"] + 0.5) * TILE_SIZE) * zoom
+            cam_x += (target_x - cam_x) * 0.14
+            cam_y += (target_y - cam_y) * 0.14
+
         screen.fill((18, 26, 22))
-        screen.blit(scaled_surf, (int(cam_x), int(cam_y)))
+        _blit_viewport(screen, world_surf, cam_x, cam_y, zoom)
         _draw_agent_overlay(screen, font, cur_agent, trail, cam_x, cam_y, zoom)
+        mini_rect = _draw_minimap(
+            screen, mini_surf, world_surf, cam_x, cam_y, zoom, agent=cur_agent, trail=trail
+        )
         _draw_agent_panel(
             screen,
             font,

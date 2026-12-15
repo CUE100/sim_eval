@@ -26,30 +26,36 @@ def _carve_stream(
     height: int,
     rng: random.Random,
     water_level: float,
+    *,
+    horizontal: bool | None = None,
+    width_scale: float = 1.0,
 ) -> set[tuple[int, int]]:
-    """Carve a gentle meandering natural stream and small pond basin."""
+    """Carve a meandering natural river/stream and lake basin scaled to map size."""
     water_cells: set[tuple[int, int]] = set()
-    horizontal = rng.random() < 0.65
+    if horizontal is None:
+        horizontal = rng.random() < 0.65
 
+    span = min(width, height)
+    size_scale = max(1.0, span / 40.0) * width_scale
     phase = rng.uniform(0.0, math.tau)
-    freq = rng.uniform(0.09, 0.16)
+    freq = rng.uniform(0.055, 0.095) / max(1.0, (width if horizontal else height) / 64.0)
     amp = (height if horizontal else width) * rng.uniform(0.14, 0.22)
-    center = (height if horizontal else width) * rng.uniform(0.35, 0.65)
-    pond_t = rng.uniform(0.3, 0.7)
+    center = (height if horizontal else width) * rng.uniform(0.32, 0.68)
+    pond_t = rng.uniform(0.28, 0.72)
 
     steps = width if horizontal else height
     for s in range(steps):
         t = s / max(1, steps - 1)
         offset = math.sin(s * freq + phase) * amp + math.cos(s * freq * 0.5 - phase) * (amp * 0.35)
         c = center + offset
-        radius = 1.45 + 0.45 * math.sin(s * 0.23 + phase)
-        # Widen slightly into a natural pond along the stream
+        radius = (1.45 + 0.45 * math.sin(s * 0.16 + phase)) * min(2.1, size_scale)
+
         dist_pond = abs(t - pond_t)
         if dist_pond < 0.12:
-            radius += (1.0 - dist_pond / 0.12) * 2.1
+            radius += (1.0 - dist_pond / 0.12) * 2.3 * min(2.2, size_scale)
 
         cx, cy = (float(s), c) if horizontal else (c, float(s))
-        r_ceil = math.ceil(radius + 2.5)
+        r_ceil = math.ceil(radius + 3.0)
         for dy in range(-r_ceil, r_ceil + 1):
             for dx in range(-r_ceil, r_ceil + 1):
                 nx = int(round(cx)) + dx
@@ -59,12 +65,12 @@ def _carve_stream(
                 d = math.hypot(nx - cx, ny - cy)
                 if d <= radius:
                     depth_factor = max(0.0, 1.0 - d / max(0.1, radius))
-                    target_elev = water_level * (0.28 + 0.58 * (1.0 - depth_factor))
+                    target_elev = water_level * (0.25 + 0.60 * (1.0 - depth_factor))
                     elevation[ny][nx] = min(elevation[ny][nx], target_elev)
                     moisture[ny][nx] = min(1.0, moisture[ny][nx] + 0.45 * depth_factor)
                     water_cells.add((nx, ny))
-                elif d <= radius + 2.5:
-                    bank_factor = 1.0 - (d - radius) / 2.5
+                elif d <= radius + 3.0:
+                    bank_factor = 1.0 - (d - radius) / 3.0
                     moisture[ny][nx] = min(1.0, moisture[ny][nx] + 0.28 * bank_factor)
 
     return water_cells
@@ -75,30 +81,33 @@ def _carve_dirt_trail(
     width: int,
     height: int,
     rng: random.Random,
+    *,
+    horizontal: bool = True,
 ) -> set[tuple[int, int]]:
     """Trace an organic footpath across walkable land, avoiding water."""
     trail: set[tuple[int, int]] = set()
-    y = rng.uniform(height * 0.22, height * 0.78)
+    base = rng.uniform((height if horizontal else width) * 0.22, (height if horizontal else width) * 0.78)
     phase = rng.uniform(0.0, math.tau)
-    amp = height * 0.12
+    amp = (height if horizontal else width) * 0.11
+    freq = 0.08 if max(width, height) >= 96 else 0.15
 
-    for x in range(width):
-        target_y = int(round(y + math.sin(x * 0.15 + phase) * amp))
-        target_y = max(2, min(height - 3, target_y))
-        if terrain_grid[target_y][x] in (
-            TerrainType.GRASS,
-            TerrainType.FIELD,
-            TerrainType.SHORE,
-        ):
-            terrain_grid[target_y][x] = TerrainType.DIRT_PATH
-            trail.add((x, target_y))
-            # Occasional 1-tile natural widening for organic feel
-            if x > 0 and (x - 1, target_y - 1) in trail and terrain_grid[target_y - 1][x] in (
+    steps = width if horizontal else height
+    for s in range(steps):
+        target = int(round(base + math.sin(s * freq + phase) * amp))
+        limit = (height if horizontal else width) - 3
+        target = max(2, min(limit, target))
+        x, y = (s, target) if horizontal else (target, s)
+        if terrain_grid[y][x] in (TerrainType.GRASS, TerrainType.FIELD, TerrainType.SHORE):
+            terrain_grid[y][x] = TerrainType.DIRT_PATH
+            trail.add((x, y))
+            prev_x, prev_y = (x - 1, y - 1) if horizontal else (x - 1, y - 1)
+            alt_x, alt_y = (x, y - 1) if horizontal else (x - 1, y)
+            if (prev_x, prev_y) in trail and terrain_grid[alt_y][alt_x] in (
                 TerrainType.GRASS,
                 TerrainType.FIELD,
             ):
-                terrain_grid[target_y - 1][x] = TerrainType.DIRT_PATH
-                trail.add((x, target_y - 1))
+                terrain_grid[alt_y][alt_x] = TerrainType.DIRT_PATH
+                trail.add((alt_x, alt_y))
     return trail
 
 
@@ -108,9 +117,11 @@ def generate_world(config: WorldConfig | None = None) -> WorldState:
     rng = random.Random(cfg.seed)
     w, h = cfg.width, cfg.height
 
-    elev_scale = 0.085
-    moist_scale = 0.075
-    forest_scale = 0.13
+    # Scale biome feature sizes smoothly for larger wilderness maps
+    macro_scale = max(1.0, min(w, h) / 48.0)
+    elev_scale = 0.085 / (macro_scale**0.55)
+    moist_scale = 0.075 / (macro_scale**0.55)
+    forest_scale = 0.13 / (macro_scale**0.45)
 
     raw_elev = [
         [fbm_2d(x * elev_scale, y * elev_scale, cfg.seed + 17, octaves=4) for x in range(w)]
@@ -129,9 +140,21 @@ def generate_world(config: WorldConfig | None = None) -> WorldState:
     moisture = _normalize_grid(raw_moist)
     forest = _normalize_grid(raw_forest)
 
-    _carve_stream(elevation, moisture, w, h, rng, cfg.water_level)
+    main_horiz = rng.random() < 0.65
+    _carve_stream(elevation, moisture, w, h, rng, cfg.water_level, horizontal=main_horiz, width_scale=1.0)
+    if w * h >= 6400:
+        # Add a narrower tributary stream on larger maps
+        _carve_stream(
+            elevation,
+            moisture,
+            w,
+            h,
+            rng,
+            cfg.water_level,
+            horizontal=not main_horiz,
+            width_scale=0.62,
+        )
 
-    # First pass: classify base terrain
     terrain_grid: list[list[TerrainType]] = []
     deep_cutoff = cfg.water_level * 0.62
     shore_cutoff = cfg.water_level + 0.055
@@ -156,7 +179,6 @@ def generate_world(config: WorldConfig | None = None) -> WorldState:
             row.append(t)
         terrain_grid.append(row)
 
-    # Smooth shoreline: ensure any land tile directly adjacent to water becomes shore if low
     for y in range(h):
         for x in range(w):
             if terrain_grid[y][x] in (TerrainType.GRASS, TerrainType.FIELD):
@@ -169,9 +191,10 @@ def generate_world(config: WorldConfig | None = None) -> WorldState:
                 if touches_water and elevation[y][x] < cfg.water_level + 0.14:
                     terrain_grid[y][x] = TerrainType.SHORE
 
-    trail_cells = _carve_dirt_trail(terrain_grid, w, h, rng)
+    trail_cells = _carve_dirt_trail(terrain_grid, w, h, rng, horizontal=True)
+    if w * h >= 6400:
+        trail_cells |= _carve_dirt_trail(terrain_grid, w, h, rng, horizontal=False)
 
-    # Second pass: place grounded ecological features
     tiles: list[list[Tile]] = []
     for y in range(h):
         tile_row: list[Tile] = []
@@ -186,7 +209,6 @@ def generate_world(config: WorldConfig | None = None) -> WorldState:
             on_trail = (x, y) in trail_cells
             if not on_trail:
                 if terrain is TerrainType.GRASS:
-                    # Woodland groves cluster where forest noise is high
                     tree_prob = cfg.tree_density * (1.85 if f_val > 0.54 else 0.18)
                     roll = rng.random()
                     if roll < tree_prob:
