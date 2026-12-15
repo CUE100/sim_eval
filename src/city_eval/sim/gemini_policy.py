@@ -152,8 +152,15 @@ class GeminiPolicy:
                     raw_payload = json.loads(resp.read().decode("utf-8"))
                 break
             except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", errors="replace")[:500]
-                last_err = RuntimeError(f"Gemini API HTTP {exc.code}: {detail}")
+                raw_err = exc.read().decode("utf-8", errors="replace")
+                msg = " ".join(raw_err.split())[:300]
+                try:
+                    err_obj = json.loads(raw_err)
+                    if isinstance(err_obj, dict) and "error" in err_obj:
+                        msg = " ".join(str(err_obj["error"].get("message", msg)).split())
+                except Exception:  # noqa: BLE001
+                    pass
+                last_err = RuntimeError(f"Gemini API HTTP {exc.code}: {msg}")
                 if exc.code in (429, 500, 503) and attempt < 3:
                     time.sleep(1.5 * (2**attempt))
                     continue
