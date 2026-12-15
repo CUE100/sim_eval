@@ -7,7 +7,7 @@ name = "city-eval"
 version = "0.1.0"
 description = "Deterministic 2.5D natural world simulation environment for empirical AI agent behavioral evaluation."
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["pygame-ce>=2.5"]
 
 [project.scripts]
 city-eval = "city_eval.cli:main"
