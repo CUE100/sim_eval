@@ -361,15 +361,19 @@ def _draw_agent_panel(
 ) -> None:
     import pygame
 
+    clean_action = " ".join(str(action).split())
+    clean_outcome = " ".join(str(outcome).split())
+    clean_reasoning = " ".join(str(reasoning).split())
+
     lines = [
         f"model: {model}   tick: {tick}/{max_ticks}   {status_line}",
         f"pos: ({agent['x']}, {agent['y']})  energy: {agent['energy']:.0f}  hydration: {agent['hydration']:.0f}  berries: {agent['berries']}",
-        f"action: {action}   outcome: {outcome}",
+        f"action: {clean_action}",
     ]
+    lines.extend(_wrap_text(f"outcome: {clean_outcome}", max_chars=54)[:2])
     if latency_ms is not None:
         lines.append(f"latency: {latency_ms:.0f} ms")
-    for r_line in _wrap_text(f"thought: {reasoning}", max_chars=54)[:3]:
-        lines.append(r_line)
+    lines.extend(_wrap_text(f"thought: {clean_reasoning}", max_chars=54)[:3])
 
     box_w = 480
     box_h = 18 + len(lines) * 18
@@ -620,7 +624,8 @@ def launch_live_run_window(
                 status_line = f"DONE (saved {log_path.name})"
             elif msg["type"] == "error":
                 status_line = "API ERROR"
-                cur_outcome = msg["error"][:65]
+                cur_outcome = msg["error"]
+                cur_reasoning = "API call failed; check error details above."
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
