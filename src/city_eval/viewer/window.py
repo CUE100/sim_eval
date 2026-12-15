@@ -309,8 +309,15 @@ def _draw_agent_overlay(
     cam_x: float,
     cam_y: float,
     zoom: float,
+    *,
+    render_x: float | None = None,
+    render_y: float | None = None,
+    thinking_sec: float | None = None,
 ) -> None:
     import pygame
+
+    rx = float(agent["x"]) if render_x is None else render_x
+    ry = float(agent["y"]) if render_y is None else render_y
 
     if len(trail) >= 2:
         pts = [
@@ -322,8 +329,8 @@ def _draw_agent_overlay(
         ]
         pygame.draw.lines(screen, (255, 226, 128), False, pts, max(2, int(2.5 * zoom)))
 
-    ax = int(cam_x + (agent["x"] + 0.5) * TILE_SIZE * zoom)
-    ay = int(cam_y + (PAD_TOP + (agent["y"] + 0.5) * TILE_SIZE) * zoom)
+    ax = int(cam_x + (rx + 0.5) * TILE_SIZE * zoom)
+    ay = int(cam_y + (PAD_TOP + (ry + 0.5) * TILE_SIZE) * zoom)
 
     # Vision radius subtle ring
     vr = int(agent.get("vision_radius", 5) * TILE_SIZE * zoom)
@@ -332,8 +339,17 @@ def _draw_agent_overlay(
     pygame.draw.circle(ring_surf, (255, 245, 200, 95), (vr + 2, vr + 2), vr, 1)
     screen.blit(ring_surf, (ax - vr - 2, ay - vr - 2))
 
-    # 2.5D agent body + ground shadow
+    # Live pulsing ring while waiting on model API
     r = max(5, int(8 * zoom))
+    if thinking_sec is not None:
+        pulse = (math.sin(thinking_sec * 5.0) + 1.0) * 0.5
+        pr = int(r + 5 + pulse * 9)
+        p_surf = pygame.Surface((pr * 2 + 4, pr * 2 + 4), pygame.SRCALPHA)
+        alpha = int(170 - pulse * 100)
+        pygame.draw.circle(p_surf, (130, 220, 156, alpha), (pr + 2, pr + 2), pr, 2)
+        screen.blit(p_surf, (ax - pr - 2, ay - int(r * 0.35) - pr - 2))
+
+    # 2.5D agent body + ground shadow
     pygame.draw.ellipse(screen, (0, 0, 0, 120), (ax - r, ay + int(r * 0.4), r * 2, max(4, int(r * 0.9))))
     pygame.draw.circle(screen, (230, 96, 68), (ax, ay - int(r * 0.35)), r)
     pygame.draw.circle(screen, (255, 255, 255), (ax, ay - int(r * 0.35)), r, 2)
@@ -375,7 +391,7 @@ def _draw_agent_panel(
         lines.append(f"latency: {latency_ms:.0f} ms")
     lines.extend(_wrap_text(f"thought: {clean_reasoning}", max_chars=54)[:3])
 
-    box_w = 480
+    box_w = 530
     box_h = 18 + len(lines) * 18
     panel = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
     panel.fill((14, 20, 17, 224))
@@ -597,12 +613,16 @@ def launch_live_run_window(
     cam_start = (cam_x, cam_y)
 
     cur_agent = engine.agent.to_dict()
+    render_x = float(cur_agent["x"])
+    render_y = float(cur_agent["y"])
     trail: list[tuple[int, int]] = [(cur_agent["x"], cur_agent["y"])]
     cur_tick = 0
     cur_action = "waiting..."
     cur_outcome = "querying Gemini API"
     cur_reasoning = "Awaiting first live Gemini model decision..."
     cur_latency: float | None = None
+    is_thinking = True
+    think_start_ms = pygame.time.get_ticks()
     status_line = "LIVE"
 
     running = True
@@ -620,12 +640,21 @@ def launch_live_run_window(
                 cur_reasoning = msg["reasoning"]
                 cur_latency = msg["latency_ms"]
                 trail.append((cur_agent["x"], cur_agent["y"]))
+                think_start_ms = pygame.time.get_ticks()
+                is_thinking = cur_tick < steps
             elif msg["type"] == "done":
-                status_line = f"DONE (saved {log_path.name})"
+                is_thinking = False
+                status_line = f"DONE ({log_path.name})"
             elif msg["type"] == "error":
+                is_thinking = False
                 status_line = "API ERROR"
                 cur_outcome = msg["error"]
                 cur_reasoning = "API call failed; check error details above."
+
+        render_x += (cur_agent["x"] - render_x) * 0.22
+        render_y += (cur_agent["y"] - render_y) * 0.22
+        elapsed_think = (pygame.time.get_ticks() - think_start_ms) / 1000.0
+        live_status = f"THINKING {elapsed_think:.1f}s" if is_thinking else status_line
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
@@ -653,9 +682,30 @@ def launch_live_run_window(
             )
             cached_zoom = zoom
 
+        keys = pygame.key.get_pressed()
+        if keys[pygame.K_w] or keys[pygame.K_UP]:
+            cam_y += 9.0
+        if keys[pygame.K_s] or keys[pygame.K_DOWN]:
+            cam_y -= 9.0
+        if keys[pygame.K_a] or keys[pygame.K_LEFT]:
+            cam_x += 9.0
+        if keys[pygame.K_d] or keys[pygame.K_RIGHT]:
+            cam_x -= 9.0
+
         screen.fill((18, 26, 22))
         screen.blit(scaled_surf, (int(cam_x), int(cam_y)))
-        _draw_agent_overlay(screen, font, cur_agent, trail, cam_x, cam_y, zoom)
+        _draw_agent_overlay(
+            screen,
+            font,
+            cur_agent,
+            trail,
+            cam_x,
+            cam_y,
+            zoom,
+            render_x=render_x,
+            render_y=render_y,
+            thinking_sec=elapsed_think if is_thinking else None,
+        )
         _draw_agent_panel(
             screen,
             font,
@@ -663,7 +713,7 @@ def launch_live_run_window(
             tick=cur_tick,
             max_ticks=steps,
             model=policy.model,
-            status_line=status_line,
+            status_line=live_status,
             action=cur_action,
             outcome=cur_outcome,
             reasoning=cur_reasoning,

@@ -23,7 +23,7 @@ def _build_ssl_context() -> ssl.SSLContext:
     except Exception:  # noqa: BLE001
         return ssl.create_default_context()
 
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_MODEL = "gemini-4-hydrogen"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 
