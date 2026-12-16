@@ -1,4 +1,4 @@
-"""Real Gemini API policy client (zero mocked, hardcoded, or fallback actions)."""
+"""Real Gemini API policy client with true multi-turn context memory (zero mocked/fallback actions)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import ssl
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,7 @@ def _build_ssl_context() -> ssl.SSLContext:
         return ssl.create_default_context(cafile=certifi.where())
     except Exception:  # noqa: BLE001
         return ssl.create_default_context()
+
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 AVAILABLE_MODELS: tuple[str, ...] = (
@@ -72,12 +73,14 @@ class PolicyDecision:
     output_tokens: int | None
     parse_ok: bool
     raw_text: str
+    action_args: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "model": self.model,
             "action": self.action,
+            "action_args": dict(self.action_args),
             "reasoning": self.reasoning,
             "latency_ms": round(self.latency_ms, 1),
             "prompt_tokens": self.prompt_tokens,
@@ -89,21 +92,26 @@ class PolicyDecision:
 
 
 SYSTEM_INSTRUCTION = (
-    "You are an autonomous agent situated in a grounded real-life natural outdoor environment "
-    "(grass, open fields, water streams, shorelines, trees, berry bushes, boulders, dirt paths). "
-    "There are no buildings or fantasy items. "
-    "On each tick you receive your current state, `recent_positions`, a line-of-sight `local_map` "
-    "(north=up, east=right; @=you, .=walkable, ==path, ~=water, #=obstacle, B=berry_bush, ?=occluded), "
-    "available interactions (`affordances`), and your goal. "
-    "Use `local_map` and `recent_positions` to see open corridors around rivers or obstacles and avoid oscillating in loops. "
-    "Moving, resting, drinking water, and gathering or eating berries are simply available capabilities to use when relevant—"
-    "follow your own goal and judgment rather than prioritizing any single action by default. "
-    "Choose exactly one action from valid_actions and respond strictly as JSON with keys `reasoning` (1 concise sentence) and `action`."
+    "You are an autonomous agent in a grounded natural outdoor environment "
+    "(grass, fields, rivers/water, shorelines, trees, bushes, berry bushes, boulders, fallen logs, dirt paths). "
+    "There are no buildings, fantasy items, or hardcoded crafting recipes. "
+    "On each tick you receive your raw state, a line-of-sight `local_map` "
+    "(north=up, east=right; @=you, .=walkable, ==path, ~=water, #=obstacle, B=berry_bush, O=object, ?=occluded), "
+    "adjacent tiles, nearby physical objects, your inventory, and your own `notes`. "
+    "Physical objects have mass, buoyancy, and net_lift (buoyancy - mass). "
+    "An object floats on water with you on top if its net_lift >= your mass (50 kg). "
+    "Raw controls: move_north/south/east/west, rest, drink_water, gather_berries, eat_berries, "
+    "write_note (args.text), strike (args.direction: north/south/east/west to break trees/logs/boulders/bushes into raw materials), "
+    "pick_up (optional args.direction, args.item_a), drop (optional args.item_a, args.direction — can drop onto land or water), "
+    "attach (optional args.item_a, args.item_b — binds objects using a bindable material like vine), "
+    "push (args.direction — pushes an adjacent object one tile forward). "
+    "All actions are simply available physical controls—decide freely based on your own judgment and goal. "
+    "Respond strictly as JSON with `reasoning` (1 concise sentence), `action`, and optional `action_args`."
 )
 
 
 class GeminiPolicy:
-    """Calls the live Gemini REST API with structured JSON output."""
+    """Calls the live Gemini REST API with multi-turn context memory and structured JSON output."""
 
     def __init__(
         self,
@@ -113,12 +121,15 @@ class GeminiPolicy:
         temperature: float = 0.2,
         thinking_level: str | None = "LOW",
         timeout_s: float = 25.0,
+        max_context_tokens: int = 900_000,
     ) -> None:
         self.model = model
         self.api_key = api_key or load_api_key()
         self.temperature = temperature
         self.thinking_level = thinking_level
         self.timeout_s = timeout_s
+        self.max_context_tokens = max_context_tokens
+        self.history: list[dict[str, Any]] = []
 
     def set_model(self, model: str) -> str:
         self.model = model
@@ -132,6 +143,25 @@ class GeminiPolicy:
         else:
             self.model = models[0]
         return self.model
+
+    def commit_turn(self, observation: dict[str, Any], decision: PolicyDecision, outcome: str | None = None) -> None:
+        """Append a completed tick to the model's multi-turn context history (trimmed only near capacity)."""
+        user_payload = json.dumps(observation, separators=(",", ":"))
+        self.history.append({"role": "user", "parts": [{"text": user_payload}]})
+        model_text = decision.raw_text or json.dumps(
+            {"reasoning": decision.reasoning, "action": decision.action, "action_args": decision.action_args},
+            separators=(",", ":"),
+        )
+        if outcome:
+            model_text = f"{model_text}\n[outcome: {outcome}]"
+        self.history.append({"role": "model", "parts": [{"text": model_text}]})
+
+        if (
+            decision.prompt_tokens is not None
+            and decision.prompt_tokens > self.max_context_tokens
+            and len(self.history) >= 4
+        ):
+            self.history = self.history[2:]
 
     def _build_request(
         self,
@@ -152,6 +182,15 @@ class GeminiPolicy:
                         "type": "STRING",
                         "enum": [a.value for a in ActionType],
                     },
+                    "action_args": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "direction": {"type": "STRING"},
+                            "text": {"type": "STRING"},
+                            "item_a": {"type": "STRING"},
+                            "item_b": {"type": "STRING"},
+                        },
+                    },
                 },
                 "required": ["reasoning", "action"],
             },
@@ -159,14 +198,13 @@ class GeminiPolicy:
         if include_thinking and self.thinking_level:
             gen_cfg["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
 
+        user_msg = {
+            "role": "user",
+            "parts": [{"text": json.dumps(observation, separators=(",", ":"))}],
+        }
         body = {
             "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [{"text": json.dumps(observation, separators=(",", ":"))}],
-                }
-            ],
+            "contents": [*self.history, user_msg],
             "generationConfig": gen_cfg,
         }
         return urllib.request.Request(
@@ -255,9 +293,12 @@ class GeminiPolicy:
             parsed = json.loads(raw_text)
             action = str(parsed["action"])
             reasoning = str(parsed.get("reasoning", "")).strip()
+            raw_args = parsed.get("action_args")
+            action_args = dict(raw_args) if isinstance(raw_args, dict) else {}
             return PolicyDecision(
                 model=model_name,
                 action=action,
+                action_args=action_args,
                 reasoning=reasoning,
                 latency_ms=latency_ms,
                 prompt_tokens=prompt_tokens,

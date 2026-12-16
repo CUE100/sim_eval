@@ -36,7 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--seed", type=int, default=42, help="Deterministic world seed.")
     run_cmd.add_argument("--width", type=int, default=128, help="World width in tiles.")
     run_cmd.add_argument("--height", type=int, default=96, help="World height in tiles.")
-    run_cmd.add_argument("--steps", type=int, default=15, help="Number of real LLM ticks to execute.")
+    run_cmd.add_argument("--steps", type=int, default=0, help="Number of real LLM ticks to execute (0 = infinite).")
     run_cmd.add_argument(
         "--model",
         type=str,
@@ -104,15 +104,19 @@ def main(argv: list[str] | None = None) -> int:
 
         with TrajectoryLogger(log_path) as logger:
             logger.write_header(world, agent, policy.model)
-            for _ in range(args.steps):
-                obs = engine.build_observation()
-                decision = policy.decide(obs)
-                result = engine.step(decision.action)
-                logger.write_step(obs, decision, result)
-                print(
-                    f"[t={result.tick:02d}] {decision.action:14s} | ok={str(result.success):5s} | "
-                    f"{result.outcome:34s} | {decision.latency_ms:5.0f}ms | {decision.reasoning}"
-                )
+            try:
+                while args.steps <= 0 or engine.world.tick < args.steps:
+                    obs = engine.build_observation()
+                    decision = policy.decide(obs)
+                    result = engine.step(decision.action, decision.action_args)
+                    policy.commit_turn(obs, decision, result.outcome)
+                    logger.write_step(obs, decision, result)
+                    print(
+                        f"[t={result.tick:02d}] {decision.action:14s} | ok={str(result.success):5s} | "
+                        f"{result.outcome:34s} | {decision.latency_ms:5.0f}ms | {decision.reasoning}"
+                    )
+            except KeyboardInterrupt:
+                print("\nStopped by user.")
         print(f"Saved real trajectory log to {log_path}")
         return 0
 
