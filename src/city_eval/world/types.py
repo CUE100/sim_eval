@@ -24,7 +24,9 @@ class FeatureType(StrEnum):
     BUSH = "bush"
     BERRY_BUSH = "berry_bush"
     BOULDER = "boulder"
+    LOOSE_STONE = "loose_stone"
     FALLEN_LOG = "fallen_log"
+    THORN_BRAMBLE = "thorn_bramble"
     WILDFLOWERS = "wildflowers"
 
 
@@ -55,7 +57,9 @@ FEATURE_BLOCKS_MOVEMENT: dict[FeatureType, bool] = {
     FeatureType.BUSH: True,
     FeatureType.BERRY_BUSH: True,
     FeatureType.BOULDER: True,
+    FeatureType.LOOSE_STONE: False,
     FeatureType.FALLEN_LOG: True,
+    FeatureType.THORN_BRAMBLE: False,
     FeatureType.WILDFLOWERS: False,
 }
 
@@ -66,8 +70,14 @@ FEATURE_BLOCKS_SIGHT: dict[FeatureType, bool] = {
     FeatureType.BUSH: False,
     FeatureType.BERRY_BUSH: False,
     FeatureType.BOULDER: True,
+    FeatureType.LOOSE_STONE: False,
     FeatureType.FALLEN_LOG: False,
+    FeatureType.THORN_BRAMBLE: False,
     FeatureType.WILDFLOWERS: False,
+}
+
+FEATURE_HAZARD_DAMAGE: dict[FeatureType, float] = {
+    FeatureType.THORN_BRAMBLE: 8.0,
 }
 
 
@@ -82,13 +92,14 @@ class Position:
 
 @dataclass(frozen=True, slots=True)
 class WorldConfig:
-    width: int = 128
-    height: int = 96
+    width: int = 256
+    height: int = 192
     seed: int = 42
     water_level: float = 0.28
     field_threshold: float = 0.56
     tree_density: float = 0.24
     rock_density: float = 0.035
+    start_time_s: float = 8.0 * 3600.0  # Day 1, 08:00 AM
 
     def __post_init__(self) -> None:
         if self.width < 12 or self.height < 12:
@@ -97,6 +108,8 @@ class WorldConfig:
             raise ValueError("water_level must be between 0.05 and 0.6.")
         if not (0.0 <= self.tree_density <= 0.8):
             raise ValueError("tree_density must be between 0.0 and 0.8.")
+        if self.start_time_s < 0.0:
+            raise ValueError("start_time_s must be non-negative.")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -107,6 +120,7 @@ class WorldConfig:
             "field_threshold": self.field_threshold,
             "tree_density": self.tree_density,
             "rock_density": self.rock_density,
+            "start_time_s": self.start_time_s,
         }
 
 
@@ -129,6 +143,10 @@ class Tile:
         return FEATURE_BLOCKS_SIGHT[self.feature]
 
     @property
+    def hazard_damage(self) -> float:
+        return FEATURE_HAZARD_DAMAGE.get(self.feature, 0.0)
+
+    @property
     def move_cost(self) -> float | None:
         if not self.walkable:
             return None
@@ -145,6 +163,7 @@ class Tile:
             "variant": self.variant,
             "walkable": self.walkable,
             "blocks_sight": self.blocks_sight,
+            "hazard_damage": self.hazard_damage,
             "move_cost": self.move_cost,
         }
 
@@ -153,7 +172,7 @@ class Tile:
 class WorldState:
     config: WorldConfig
     tiles: list[list[Tile]]
-    tick: int = 0
+    world_time_s: float = 8.0 * 3600.0
     agents: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -196,8 +215,8 @@ class WorldState:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "schema_version": "0.1.0",
-            "tick": self.tick,
+            "schema_version": "0.2.0",
+            "world_time_s": round(self.world_time_s, 1),
             "config": self.config.to_dict(),
             "summary": self.summary(),
             "tiles": [[tile.to_dict() for tile in row] for row in self.tiles],

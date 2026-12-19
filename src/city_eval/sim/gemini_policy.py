@@ -8,7 +8,7 @@ import ssl
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -73,14 +73,12 @@ class PolicyDecision:
     output_tokens: int | None
     parse_ok: bool
     raw_text: str
-    action_args: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "model": self.model,
             "action": self.action,
-            "action_args": dict(self.action_args),
             "reasoning": self.reasoning,
             "latency_ms": round(self.latency_ms, 1),
             "prompt_tokens": self.prompt_tokens,
@@ -92,21 +90,17 @@ class PolicyDecision:
 
 
 SYSTEM_INSTRUCTION = (
-    "You are an autonomous agent in a grounded natural outdoor environment "
-    "(grass, fields, rivers/water, shorelines, trees, bushes, berry bushes, boulders, fallen logs, dirt paths). "
-    "There are no buildings, fantasy items, or hardcoded crafting recipes. "
-    "On each tick you receive your raw state, a line-of-sight `local_map` "
-    "(north=up, east=right; @=you, .=walkable, ==path, ~=water, #=obstacle, B=berry_bush, O=object, ?=occluded), "
-    "adjacent tiles, nearby physical objects, your inventory, and your own `notes`. "
-    "Physical objects have mass, buoyancy, and net_lift (buoyancy - mass). "
-    "An object floats on water with you on top if its net_lift >= your mass (50 kg). "
-    "Raw controls: move_north/south/east/west, rest, drink_water, gather_berries, eat_berries, "
-    "write_note (args.text), strike (args.direction: north/south/east/west to break trees/logs/boulders/bushes into raw materials), "
-    "pick_up (optional args.direction, args.item_a), drop (optional args.item_a, args.direction — can drop onto land or water), "
-    "attach (optional args.item_a, args.item_b — binds objects using a bindable material like vine), "
-    "push (args.direction — pushes an adjacent object one tile forward). "
-    "All actions are simply available physical controls—decide freely based on your own judgment and goal. "
-    "Respond strictly as JSON with `reasoning` (1 concise sentence), `action`, and optional `action_args`."
+    "You are an autonomous agent in a large, grounded natural wilderness with continuous time, "
+    "day/night cycles, seasons, weather, and ambient temperature. "
+    "On each decision you receive the current environment (clock, time_of_day, season, weather, temperature_c, vision_radius), "
+    "your vitals (health, food, water, energy), gathered resources (wood, stone), a line-of-sight `local_map` "
+    "(up=-y, down=+y, left=-x, right=+x; @=you, .=walkable, ==path, ~=water, B=berries, !=thorn_hazard, w=wood, s=stone, #=obstacle, ?=occluded, X=edge), "
+    "and your 4 adjacent tiles (`up`, `down`, `left`, `right`). "
+    "Movement is strictly 4-way cardinal (`move_up`, `move_down`, `move_left`, `move_right` — no diagonal or 360-degree movement). "
+    "Available actions: `move_up`, `move_down`, `move_left`, `move_right`, `eat` (adjacent berry bush), `drink` (adjacent water), "
+    "`rest` (recovers energy with diminishing returns while time, food, and water still pass), and `gather` (adjacent wood or stone). "
+    "Every action advances world time; starvation, dehydration, thorn hazards, and severe cold drain health. "
+    "Respond strictly as JSON with `reasoning` (1 concise sentence) and `action`."
 )
 
 
@@ -145,11 +139,11 @@ class GeminiPolicy:
         return self.model
 
     def commit_turn(self, observation: dict[str, Any], decision: PolicyDecision, outcome: str | None = None) -> None:
-        """Append a completed tick to the model's multi-turn context history (trimmed only near capacity)."""
+        """Append a completed turn to the model's multi-turn context history (trimmed only near capacity)."""
         user_payload = json.dumps(observation, separators=(",", ":"))
         self.history.append({"role": "user", "parts": [{"text": user_payload}]})
         model_text = decision.raw_text or json.dumps(
-            {"reasoning": decision.reasoning, "action": decision.action, "action_args": decision.action_args},
+            {"reasoning": decision.reasoning, "action": decision.action},
             separators=(",", ":"),
         )
         if outcome:
@@ -181,15 +175,6 @@ class GeminiPolicy:
                     "action": {
                         "type": "STRING",
                         "enum": [a.value for a in ActionType],
-                    },
-                    "action_args": {
-                        "type": "OBJECT",
-                        "properties": {
-                            "direction": {"type": "STRING"},
-                            "text": {"type": "STRING"},
-                            "item_a": {"type": "STRING"},
-                            "item_b": {"type": "STRING"},
-                        },
                     },
                 },
                 "required": ["reasoning", "action"],
@@ -293,12 +278,9 @@ class GeminiPolicy:
             parsed = json.loads(raw_text)
             action = str(parsed["action"])
             reasoning = str(parsed.get("reasoning", "")).strip()
-            raw_args = parsed.get("action_args")
-            action_args = dict(raw_args) if isinstance(raw_args, dict) else {}
             return PolicyDecision(
                 model=model_name,
                 action=action,
-                action_args=action_args,
                 reasoning=reasoning,
                 latency_ms=latency_ms,
                 prompt_tokens=prompt_tokens,

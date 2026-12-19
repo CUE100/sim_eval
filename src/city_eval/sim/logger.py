@@ -1,4 +1,4 @@
-"""Structured JSONL trajectory logger and loader for reproducible behavioral evals."""
+"""Structured JSONL trajectory logger and loader for reproducible continuous-time behavioral evals."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from city_eval.world.types import WorldState
 
 
 class TrajectoryLogger:
-    """Writes one JSON object per line: header first, then one record per executed tick."""
+    """Writes one JSON object per line: header first, then one event record per executed action."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -37,8 +37,10 @@ class TrajectoryLogger:
         step_result: StepResult,
     ) -> None:
         record = {
-            "type": "step",
-            "tick": step_result.tick,
+            "type": "event",
+            "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+            "world_time_s": round(step_result.world_time_s, 1),
+            "clock": step_result.clock,
             "observation": observation,
             "decision": decision.to_dict(),
             "result": step_result.to_dict(),
@@ -60,17 +62,17 @@ class TrajectoryLogger:
 
 
 def load_trajectory(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Load a recorded JSONL trajectory into (header, steps)."""
+    """Load a recorded JSONL trajectory into (header, events)."""
     header: dict[str, Any] | None = None
-    steps: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
     for raw in path.read_text(encoding="utf-8").splitlines():
         if not raw.strip():
             continue
         obj = json.loads(raw)
         if obj.get("type") == "run_header":
             header = obj
-        elif obj.get("type") == "step":
-            steps.append(obj)
+        elif obj.get("type") in ("event", "step"):
+            events.append(obj)
     if header is None:
         raise ValueError(f"Trajectory file {path} is missing a run_header record.")
-    return header, steps
+    return header, events

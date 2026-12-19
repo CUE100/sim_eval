@@ -1,4 +1,4 @@
-"""Deterministic procedural generator for a grounded natural Earth environment."""
+"""Deterministic procedural generator for a grounded, large-scale natural Earth environment."""
 
 from __future__ import annotations
 
@@ -36,23 +36,23 @@ def _carve_stream(
         horizontal = rng.random() < 0.65
 
     span = min(width, height)
-    size_scale = max(1.0, span / 40.0) * width_scale
+    size_scale = max(1.0, span / 44.0) * width_scale
     phase = rng.uniform(0.0, math.tau)
     freq = rng.uniform(0.055, 0.095) / max(1.0, (width if horizontal else height) / 64.0)
     amp = (height if horizontal else width) * rng.uniform(0.14, 0.22)
-    center = (height if horizontal else width) * rng.uniform(0.32, 0.68)
-    pond_t = rng.uniform(0.28, 0.72)
+    center = (height if horizontal else width) * rng.uniform(0.28, 0.72)
+    pond_t = rng.uniform(0.25, 0.75)
 
     steps = width if horizontal else height
     for s in range(steps):
         t = s / max(1, steps - 1)
         offset = math.sin(s * freq + phase) * amp + math.cos(s * freq * 0.5 - phase) * (amp * 0.35)
         c = center + offset
-        radius = (1.45 + 0.45 * math.sin(s * 0.16 + phase)) * min(2.1, size_scale)
+        radius = (1.45 + 0.45 * math.sin(s * 0.16 + phase)) * min(2.4, size_scale)
 
         dist_pond = abs(t - pond_t)
         if dist_pond < 0.12:
-            radius += (1.0 - dist_pond / 0.12) * 2.3 * min(2.2, size_scale)
+            radius += (1.0 - dist_pond / 0.12) * 2.4 * min(2.5, size_scale)
 
         cx, cy = (float(s), c) if horizontal else (c, float(s))
         r_ceil = math.ceil(radius + 3.0)
@@ -89,7 +89,7 @@ def _carve_dirt_trail(
     base = rng.uniform((height if horizontal else width) * 0.22, (height if horizontal else width) * 0.78)
     phase = rng.uniform(0.0, math.tau)
     amp = (height if horizontal else width) * 0.11
-    freq = 0.08 if max(width, height) >= 96 else 0.15
+    freq = 0.06 if max(width, height) >= 160 else (0.08 if max(width, height) >= 96 else 0.15)
 
     steps = width if horizontal else height
     for s in range(steps):
@@ -100,7 +100,7 @@ def _carve_dirt_trail(
         if terrain_grid[y][x] in (TerrainType.GRASS, TerrainType.FIELD, TerrainType.SHORE):
             terrain_grid[y][x] = TerrainType.DIRT_PATH
             trail.add((x, y))
-            prev_x, prev_y = (x - 1, y - 1) if horizontal else (x - 1, y - 1)
+            prev_x, prev_y = (x - 1, y - 1)
             alt_x, alt_y = (x, y - 1) if horizontal else (x - 1, y)
             if (prev_x, prev_y) in trail and terrain_grid[alt_y][alt_x] in (
                 TerrainType.GRASS,
@@ -117,7 +117,6 @@ def generate_world(config: WorldConfig | None = None) -> WorldState:
     rng = random.Random(cfg.seed)
     w, h = cfg.width, cfg.height
 
-    # Scale biome feature sizes smoothly for larger wilderness maps
     macro_scale = max(1.0, min(w, h) / 48.0)
     elev_scale = 0.085 / (macro_scale**0.55)
     moist_scale = 0.075 / (macro_scale**0.55)
@@ -143,7 +142,6 @@ def generate_world(config: WorldConfig | None = None) -> WorldState:
     main_horiz = rng.random() < 0.65
     _carve_stream(elevation, moisture, w, h, rng, cfg.water_level, horizontal=main_horiz, width_scale=1.0)
     if w * h >= 6400:
-        # Add a narrower tributary stream on larger maps
         _carve_stream(
             elevation,
             moisture,
@@ -152,7 +150,19 @@ def generate_world(config: WorldConfig | None = None) -> WorldState:
             rng,
             cfg.water_level,
             horizontal=not main_horiz,
-            width_scale=0.62,
+            width_scale=0.65,
+        )
+    if w * h >= 25000:
+        # Second tributary stream for very large wilderness maps
+        _carve_stream(
+            elevation,
+            moisture,
+            w,
+            h,
+            rng,
+            cfg.water_level,
+            horizontal=main_horiz,
+            width_scale=0.55,
         )
 
     terrain_grid: list[list[TerrainType]] = []
@@ -213,11 +223,13 @@ def generate_world(config: WorldConfig | None = None) -> WorldState:
                     roll = rng.random()
                     if roll < tree_prob:
                         feature = FeatureType.PINE_TREE if e > 0.63 else FeatureType.OAK_TREE
-                    elif roll < tree_prob + 0.045 and f_val > 0.48:
-                        feature = FeatureType.BERRY_BUSH if m > 0.52 else FeatureType.BUSH
-                    elif roll < tree_prob + 0.052 and f_val > 0.62:
+                    elif roll < tree_prob + 0.045 and f_val > 0.46:
+                        feature = FeatureType.BERRY_BUSH if m > 0.48 else FeatureType.BUSH
+                    elif roll < tree_prob + 0.056 and f_val > 0.58:
                         feature = FeatureType.FALLEN_LOG
-                    elif roll < tree_prob + 0.11 and f_val < 0.45:
+                    elif roll < tree_prob + 0.068 and f_val > 0.50:
+                        feature = FeatureType.THORN_BRAMBLE
+                    elif roll < tree_prob + 0.115 and f_val < 0.45:
                         feature = FeatureType.WILDFLOWERS
                 elif terrain is TerrainType.FIELD:
                     roll = rng.random()
@@ -225,17 +237,24 @@ def generate_world(config: WorldConfig | None = None) -> WorldState:
                         feature = FeatureType.OAK_TREE
                     elif roll < cfg.tree_density * 0.12 + 0.025:
                         feature = FeatureType.BUSH
+                    elif roll < cfg.tree_density * 0.12 + 0.038:
+                        feature = FeatureType.THORN_BRAMBLE
                     elif roll < cfg.tree_density * 0.12 + 0.16:
                         feature = FeatureType.WILDFLOWERS
                 elif terrain is TerrainType.ROCKY_GROUND:
                     roll = rng.random()
                     if roll < cfg.rock_density * 6.5:
                         feature = FeatureType.BOULDER
-                    elif roll < cfg.rock_density * 6.5 + cfg.tree_density * 0.35:
+                    elif roll < cfg.rock_density * 11.5:
+                        feature = FeatureType.LOOSE_STONE
+                    elif roll < cfg.rock_density * 11.5 + cfg.tree_density * 0.30:
                         feature = FeatureType.PINE_TREE
                 elif terrain is TerrainType.SHORE:
-                    if rng.random() < cfg.rock_density * 1.4:
+                    roll = rng.random()
+                    if roll < cfg.rock_density * 1.4:
                         feature = FeatureType.BOULDER
+                    elif roll < cfg.rock_density * 3.8:
+                        feature = FeatureType.LOOSE_STONE
 
             tile_row.append(
                 Tile(
@@ -250,4 +269,4 @@ def generate_world(config: WorldConfig | None = None) -> WorldState:
             )
         tiles.append(tile_row)
 
-    return WorldState(config=cfg, tiles=tiles, tick=0, agents=[])
+    return WorldState(config=cfg, tiles=tiles, world_time_s=cfg.start_time_s, agents=[])
