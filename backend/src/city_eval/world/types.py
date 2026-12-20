@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+import hashlib
+import json
 from typing import Any
 
 
@@ -209,9 +211,23 @@ class WorldState:
             "feature_counts": feature_counts,
         }
 
+    def content_hash(self) -> str:
+        """Deterministic SHA-256 hash of config + terrain/feature layout."""
+        h = hashlib.sha256()
+        h.update(json.dumps(self.config.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        for row in self.tiles:
+            line = ";".join(
+                f"{t.terrain.value}:{t.feature.value}:{t.variant}:{round(t.elevation, 4)}:{round(t.moisture, 4)}"
+                for t in row
+            )
+            h.update(line.encode("utf-8"))
+            h.update(b"\n")
+        return h.hexdigest()
+
     def to_dict(self) -> dict[str, Any]:
         return {
-            "schema_version": "0.2.0",
+            "schema_version": "0.3.0",
+            "world_hash": self.content_hash(),
             "world_time_s": round(self.world_time_s, 1),
             "config": self.config.to_dict(),
             "summary": self.summary(),

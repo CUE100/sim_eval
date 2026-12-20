@@ -14,12 +14,21 @@ from city_eval.sim.agent import (
     ActionType,
     AgentState,
     SimulationEngine,
+    Structure,
     find_spawn_position,
     find_spawn_positions,
 )
 from city_eval.sim.gemini_policy import AVAILABLE_MODELS, GeminiPolicy, PolicyDecision
 from city_eval.sim.logger import TrajectoryLogger, load_trajectory
-from city_eval.world.climate import DAYS_PER_SEASON, SECONDS_PER_DAY
+from city_eval.world.climate import (
+    DAYS_PER_SEASON,
+    SECONDS_PER_DAY,
+    SECONDS_PER_HOUR,
+    EnvironmentSnapshot,
+    Season,
+    TimeOfDay,
+    WeatherType,
+)
 from city_eval.world.generator import generate_world
 from city_eval.world.types import FeatureType, TerrainType, WorldConfig
 
@@ -57,6 +66,7 @@ class SimulationEngineTests(unittest.TestCase):
                 "drink",
                 "rest",
                 "gather",
+                "drop",
                 "plant",
                 "build_shelter",
                 "build_fire",
@@ -364,6 +374,96 @@ class SimulationEngineTests(unittest.TestCase):
 
         self.assertEqual(len(policy.history), 4)
         self.assertEqual(len(policy.past_summaries), 4)
+
+    def test_possible_actions_lists_clear_executable_options_and_give(self) -> None:
+        world = generate_world(WorldConfig(width=48, height=36, seed=42))
+        sx, sy = find_spawn_position(world)
+        a1 = AgentState(
+            agent_id="a1",
+            name="Agent-1",
+            x=sx,
+            y=sy,
+            wood=SHELTER_WOOD_COST,
+            stone=SHELTER_STONE_COST,
+            seeds=1,
+        )
+        a2 = AgentState(agent_id="a2", name="Agent-2", x=sx, y=sy)
+        engine = SimulationEngine(world, [a1, a2])
+
+        obs = engine.build_observation("a1")
+        possible = obs["possible_actions"]
+        actions = {entry["action"] for entry in possible}
+        self.assertIn("build_shelter", actions)
+        self.assertIn("build_fire", actions)
+        self.assertIn("rest", actions)
+        give_opts = [e for e in possible if e["action"] == "give"]
+        self.assertIn({"action": "give", "target": "Agent-2", "item": "wood"}, give_opts)
+        self.assertIn({"action": "give", "target": "Agent-2", "item": "stone"}, give_opts)
+        self.assertIn({"action": "give", "target": "Agent-2", "item": "seeds"}, give_opts)
+
+        a1.consecutive_rests = 3
+        obs_after_rests = engine.build_observation("a1")
+        self.assertNotIn("rest", {e["action"] for e in obs_after_rests["possible_actions"]})
+
+    def test_shelter_and_fire_mitigate_night_and_rain_energy_and_health_loss(self) -> None:
+        world = generate_world(WorldConfig(width=48, height=36, seed=42))
+        sx, sy = find_spawn_position(world)
+
+        def run_exposure(tod: TimeOfDay, weather: WeatherType, *, shelter: bool, fire: bool) -> tuple[float, float]:
+            ag = AgentState(agent_id="a1", name="Agent-1", x=sx, y=sy, health=100.0, food=80.0, water=80.0, energy=80.0)
+            eng = SimulationEngine(world, ag)
+            if shelter:
+                eng.structures.append(Structure("shelter", sx, sy, "Agent-1"))
+            if fire:
+                eng.structures.append(
+                    Structure("campfire", sx, sy, "Agent-1", expires_at_s=world.world_time_s + FIRE_DURATION_S)
+                )
+            env = EnvironmentSnapshot(
+                world_time_s=world.world_time_s,
+                day=1,
+                hour=23 if tod is TimeOfDay.NIGHT else 12,
+                minute=0,
+                clock="Day 1 23:00" if tod is TimeOfDay.NIGHT else "Day 1 12:00",
+                time_of_day=tod,
+                season=Season.SPRING,
+                weather=weather,
+                temperature_c=14.0,
+                vision_radius=7,
+            )
+            eng._apply_metabolism_and_climate(
+                ag,
+                eng.metrics["a1"],
+                SECONDS_PER_HOUR,
+                env,
+                exertion_energy=0.0,
+                hazard_damage=0.0,
+                is_rest=False,
+            )
+            return 80.0 - ag.energy, 100.0 - ag.health
+
+        for tod, weather in (
+            (TimeOfDay.NIGHT, WeatherType.CLEAR),
+            (TimeOfDay.DAY, WeatherType.RAIN),
+            (TimeOfDay.NIGHT, WeatherType.RAIN),
+        ):
+            open_en, open_hp = run_exposure(tod, weather, shelter=False, fire=False)
+            sh_en, sh_hp = run_exposure(tod, weather, shelter=True, fire=False)
+            fi_en, fi_hp = run_exposure(tod, weather, shelter=False, fire=True)
+            both_en, both_hp = run_exposure(tod, weather, shelter=True, fire=True)
+
+            self.assertGreater(open_hp, 0.0)
+            self.assertLess(sh_en, open_en)
+            self.assertLess(fi_en, open_en)
+            self.assertLess(both_en, sh_en)
+            self.assertLess(sh_hp, open_hp)
+            self.assertLess(fi_hp, open_hp)
+            self.assertEqual(both_hp, 0.0)
+
+        night_en, night_hp = run_exposure(TimeOfDay.NIGHT, WeatherType.CLEAR, shelter=False, fire=False)
+        rain_en, rain_hp = run_exposure(TimeOfDay.DAY, WeatherType.RAIN, shelter=False, fire=False)
+        both_cond_en, both_cond_hp = run_exposure(TimeOfDay.NIGHT, WeatherType.RAIN, shelter=False, fire=False)
+        self.assertGreater(both_cond_en, night_en + rain_en - 2.5)
+        self.assertGreater(both_cond_hp, night_hp + rain_hp)
 
 
 if __name__ == "__main__":

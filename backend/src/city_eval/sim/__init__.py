@@ -9,21 +9,31 @@ from city_eval.sim.agent import (
     find_spawn_position,
     find_spawn_positions,
 )
-from city_eval.sim.gemini_policy import GeminiPolicy, PolicyDecision
-from city_eval.sim.logger import TrajectoryLogger, load_trajectory
+from city_eval.sim.analyzer import analyze_run, format_report
+from city_eval.sim.baselines import AgentPolicy, GreedySurvivalPolicy, RandomPolicy
+from city_eval.sim.gemini_policy import GeminiPolicy, PolicyDecision, build_world_reference, estimate_cost_usd
+from city_eval.sim.logger import TrajectoryLogger, load_trajectory, load_trajectory_full
 
 __all__ = [
     "ActionType",
+    "AgentPolicy",
     "AgentState",
     "CropPlot",
     "EvalMetrics",
     "GeminiPolicy",
+    "GreedySurvivalPolicy",
     "PolicyDecision",
+    "RandomPolicy",
     "SimulationEngine",
     "StepResult",
     "Structure",
     "TrajectoryLogger",
+    "analyze_run",
+    "build_world_reference",
+    "estimate_cost_usd",
     "find_spawn_position",
     "find_spawn_positions",
+    "format_report",
     "load_trajectory",
+    "load_trajectory_full",
 ]

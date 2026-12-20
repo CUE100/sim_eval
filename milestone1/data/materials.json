@@ -2,6 +2,7 @@
   "wood": {
     "symbol": "w",
     "solid": true,
+    "ground_walkable": true,
     "blocks_wind": true,
     "insulation": 0.65,
     "flammable": true,
@@ -15,6 +16,7 @@
   "stone": {
     "symbol": "s",
     "solid": true,
+    "ground_walkable": true,
     "blocks_wind": true,
     "insulation": 0.85,
     "flammable": false,
@@ -29,6 +31,7 @@
   "berry": {
     "symbol": "b",
     "solid": false,
+    "ground_walkable": true,
     "blocks_wind": false,
     "insulation": 0.0,
     "flammable": false,
@@ -47,6 +50,21 @@
     "flammable": false,
     "burn_time_s": 7200,
     "heat_emission": 18.0,
+    "burn_damage": 12.0,
+    "leaves_on_burnout": "ash",
+    "pickable": false,
+    "placeable": false,
+    "edible_food": 0.0,
+    "edible_water": 0.0
+  },
+  "ash": {
+    "symbol": ",",
+    "solid": false,
+    "ground_walkable": true,
+    "blocks_wind": false,
+    "insulation": 0.0,
+    "flammable": false,
+    "heat_emission": 0.0,
     "pickable": false,
     "placeable": false,
     "edible_food": 0.0,

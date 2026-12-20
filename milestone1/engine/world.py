@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import random
 from dataclasses import dataclass, field
@@ -7,15 +9,83 @@ from typing import Any
 
 from milestone1.engine.registry import Registry
 
+_LOOSE_SCATTER_ITEMS: frozenset[str] = frozenset({"wood", "stone", "berry"})
+_TERRAIN_MATERIALS: frozenset[str] = frozenset({"water", "ash", "grass"})
 
-@dataclass(slots=True)
+
 class Cell:
-    material: str | None = None
-    yield_left: int = 0
-    burn_left_s: float = 0.0
+    """Layered physical cell: terrain + optional structure + walkable ground_items."""
+
+    __slots__ = ("terrain", "structure", "ground_items", "yield_left", "burn_left_s")
+
+    def __init__(
+        self,
+        material: str | None = None,
+        yield_left: int = 0,
+        burn_left_s: float = 0.0,
+        *,
+        terrain: str = "grass",
+        structure: str | None = None,
+        ground_items: dict[str, int] | None = None,
+        as_structure: bool = False,
+    ) -> None:
+        self.terrain: str = terrain
+        self.structure: str | None = structure
+        self.ground_items: dict[str, int] = dict(ground_items) if ground_items else {}
+        self.yield_left: int = yield_left
+        self.burn_left_s: float = burn_left_s
+        if material is not None:
+            self.material = material if not as_structure else None
+            if as_structure:
+                if material in _TERRAIN_MATERIALS:
+                    self.terrain = material
+                else:
+                    self.structure = material
+
+    @property
+    def material(self) -> str | None:
+        """Primary visible material for backward compatibility."""
+        if self.structure is not None:
+            return self.structure
+        if self.ground_items:
+            return next(iter(sorted(self.ground_items)))
+        if self.terrain != "grass":
+            return self.terrain
+        return None
+
+    @material.setter
+    def material(self, value: str | None) -> None:
+        if value is None:
+            self.structure = None
+            self.ground_items.clear()
+            if self.terrain == "water":
+                self.terrain = "grass"
+        elif value in _TERRAIN_MATERIALS:
+            self.terrain = value
+            self.structure = None
+        elif value in _LOOSE_SCATTER_ITEMS:
+            self.ground_items[value] = self.ground_items.get(value, 0) + 1
+        else:
+            self.structure = value
+
+    def add_ground_item(self, item: str, qty: int = 1) -> None:
+        self.ground_items[item] = self.ground_items.get(item, 0) + qty
+
+    def remove_ground_item(self, item: str, qty: int = 1) -> bool:
+        have = self.ground_items.get(item, 0)
+        if have < qty:
+            return False
+        if have == qty:
+            del self.ground_items[item]
+        else:
+            self.ground_items[item] = have - qty
+        return True
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "terrain": self.terrain,
+            "structure": self.structure,
+            "ground_items": dict(sorted(self.ground_items.items())),
             "material": self.material,
             "yield_left": self.yield_left,
             "burn_left_s": round(self.burn_left_s, 1),
@@ -35,6 +105,7 @@ class Agent:
     inventory: dict[str, int] = field(default_factory=dict)
     max_carry: int = 16
     alive: bool = True
+    consecutive_rests: int = 0
     memory: str = ""
     last_action: str = ""
     last_said: str = ""
@@ -104,9 +175,33 @@ class World:
     def is_walkable(self, x: int, y: int, registry: Registry) -> bool:
         if not self.in_bounds(x, y):
             return False
-        if registry.prop(self.grid[y][x].material, "solid", False):
+        c = self.grid[y][x]
+        if registry.prop(c.terrain, "solid", False):
+            return False
+        if c.structure is not None and registry.prop(c.structure, "solid", False):
             return False
         return True
+
+    def content_hash(self) -> str:
+        h = hashlib.sha256()
+        h.update(f"{self.width}x{self.height}:{self.seed}:{round(self.world_time_s, 1)}\n".encode("utf-8"))
+        for row in self.grid:
+            line = ";".join(
+                f"{c.terrain}:{c.structure or ''}:{','.join(f'{k}={v}' for k, v in sorted(c.ground_items.items()))}:{c.yield_left}"
+                for c in row
+            )
+            h.update((line + "\n").encode("utf-8"))
+        return h.hexdigest()
+
+    def snapshot_cells(self) -> list[dict[str, Any]]:
+        """Sparse list of non-empty cells for compact replay logging."""
+        out: list[dict[str, Any]] = []
+        for y in range(self.height):
+            for x in range(self.width):
+                c = self.grid[y][x]
+                if c.terrain != "grass" or c.structure is not None or c.ground_items:
+                    out.append({"x": x, "y": y, **c.to_dict()})
+        return out
 
 
 def create_world(
@@ -126,30 +221,30 @@ def create_world(
     for y in range(height):
         for x in range(width):
             if math.hypot(x - pond_x, y - pond_y) <= 2.3:
-                grid[y][x] = Cell(material="water")
+                grid[y][x] = Cell(terrain="water")
 
     for y in range(height):
         for x in range(width):
-            if grid[y][x].material is not None:
+            if grid[y][x].terrain != "grass":
                 continue
             r = rng.random()
             if r < 0.14:
-                grid[y][x] = Cell(material="tree", yield_left=int(registry.prop("tree", "harvest_yield", 3)))
+                grid[y][x] = Cell(structure="tree", yield_left=int(registry.prop("tree", "harvest_yield", 3)))
             elif r < 0.19:
-                grid[y][x] = Cell(material="boulder", yield_left=int(registry.prop("boulder", "harvest_yield", 3)))
+                grid[y][x] = Cell(structure="boulder", yield_left=int(registry.prop("boulder", "harvest_yield", 3)))
             elif r < 0.24:
-                grid[y][x] = Cell(material="bush", yield_left=int(registry.prop("bush", "harvest_yield", 2)))
+                grid[y][x] = Cell(structure="bush", yield_left=int(registry.prop("bush", "harvest_yield", 2)))
             elif r < 0.28:
-                grid[y][x] = Cell(material="wood", yield_left=1)
+                grid[y][x] = Cell(ground_items={"wood": 1}, yield_left=1)
             elif r < 0.31:
-                grid[y][x] = Cell(material="stone", yield_left=1)
+                grid[y][x] = Cell(ground_items={"stone": 1}, yield_left=1)
 
     cx, cy = width // 2, height // 2
     open_tiles = [
         ((x - cx) ** 2 + (y - cy) ** 2, x, y)
         for y in range(height)
         for x in range(width)
-        if grid[y][x].material is None
+        if grid[y][x].terrain == "grass" and grid[y][x].structure is None
     ]
     open_tiles.sort()
 

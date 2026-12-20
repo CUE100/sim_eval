@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "city-eval"
+version = "0.2.0"
+description = "Deterministic 2.5D natural world simulation environment for empirical AI agent behavioral evaluation."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+viewer = ["pygame-ce>=2.5"]
+http = ["certifi>=2024.0"]
+all = ["pygame-ce>=2.5", "certifi>=2024.0"]
+
+[project.scripts]
+city-eval = "city_eval.cli:main"
+
+[tool.setuptools]
+packages = ["city_eval", "city_eval.world", "city_eval.sim", "viewer"]
+
+[tool.setuptools.package-dir]
+city_eval = "backend/src/city_eval"
+viewer = "frontend/viewer"

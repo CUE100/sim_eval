@@ -113,6 +113,8 @@ class EnvironmentSnapshot:
         return {
             "world_time_s": round(self.world_time_s, 1),
             "day": self.day,
+            "hour": self.hour,
+            "minute": self.minute,
             "clock": self.clock,
             "time_of_day": self.time_of_day.value,
             "season": self.season.value,

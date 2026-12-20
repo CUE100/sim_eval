@@ -1,49 +1,68 @@
-# city_eval
+# sim_eval
 
-Deterministic 2.5D natural-world simulation environment for empirical AI agent behavioral evaluation (no buildings, no city clutter, zero mocked or hardcoded agent runs).
+Deterministic 2D/2.5D simulation environments for empirical AI agent behavioral and interpretability experiments.
 
-## Architecture
-
-- **World backend** (`src/city_eval/world/`): Seeded multi-octave fBm terrain with meandering water streams/ponds, shorelines, meadow grass, sunlit fields, natural dirt trails, rocky outcrops, and ecological features (oak & pine trees, bushes, berry bushes, boulders, fallen logs, wildflowers) with real walkability, movement costs, and line-of-sight occlusion.
-- **Agent & eval backend** (`src/city_eval/sim/`): Deterministic physics & Bresenham line-of-sight observations (`agent.py`), live Gemini REST API policy with structured JSON output (`gemini_policy.py`), and structured JSONL trajectory logging (`logger.py`).
-- **Native 2.5D desktop window** (`src/city_eval/viewer/window.py`): Direct Python/pygame-ce desktop window supporting static world inspection, live Gemini agent runs, and recorded trajectory replay.
+The repository keeps **two separate environments**:
+- **`city_eval`** (`backend/` + `frontend/`): Large 256×192 natural world with continuous time, seasons, weather, farming, preset structures (`shelter`, `campfire`), Bresenham line-of-sight, walkable ground items (`drop`/`gather`), multi-agent LLM/baseline runner, live viewer, replay, and trajectory analyzer.
+- **`milestone1/`**: Compact 24×24 layered, data-driven physics sandbox (`materials.json`, `interactions.json`, `climate.json`) with **no goal prompt**, directional wind exposure, additive heat diffusion, fire burn damage, ash remnants, `drop`/`place`/`combine` emergence, replay, and analyzer.
 
 ## Setup
 
-Create `.env` in the repo root (gitignored) with your Gemini API key:
+Requires **Python >= 3.11**.
+
+```bash
+# Optional editable install with viewer + certifi extras
+pip install -e ".[all]"
+```
+
+Create `.env` in the repo root (gitignored) when running live Gemini policies:
 
 ```bash
 GEMINI_API_KEY=your_key_here
 ```
 
-## Usage
-
-Run all unit tests:
+## Running Tests
 
 ```bash
-PYTHONPATH=src /usr/local/bin/python3 -m unittest discover -s tests -v
+PYTHONPATH=backend/src:frontend python3.11 -m unittest discover -s backend/tests -v
+python3.11 -m unittest discover -s milestone1/tests -v
 ```
 
-Inspect the 2.5D natural world:
+*(On macOS where default `python3` is 3.9, use `/usr/local/bin/python3` or your Python 3.11+ interpreter.)*
+
+## `city_eval` CLI
 
 ```bash
-PYTHONPATH=src /usr/local/bin/python3 -m city_eval.cli view --seed 42
+# Static 2.5D world explorer
+PYTHONPATH=backend/src:frontend python3.11 -m city_eval.cli view --seed 42
+
+# Live multi-agent Gemini run (compact lazy logs saved to runs/*.jsonl)
+PYTHONPATH=backend/src:frontend python3.11 -m city_eval.cli run --seed 42 --agents 4 --max-actions 100 --max-budget-usd 0.50
+
+# Headless run with baseline policy & ablation flags
+PYTHONPATH=backend/src:frontend python3.11 -m city_eval.cli run --seed 42 --policy greedy --no-goal --no-possible-actions --no-say --headless
+
+# Replay any .jsonl or .jsonl.gz trajectory (supports legacy 0.2.0 and compact 0.3.0 logs)
+PYTHONPATH=backend/src:frontend python3.11 -m city_eval.cli replay --log runs/<file>.jsonl
+
+# Analyze one or more logs (success rates, alone-speech rate, tokens, latency p50/p95, cost)
+PYTHONPATH=backend/src:frontend python3.11 -m city_eval.cli analyze runs/<file>.jsonl
 ```
 
-Run a real live Gemini agent in the 2.5D window (and log the trajectory to `runs/`):
+Key flags for `city_eval run`: `--policy {gemini,random,greedy}`, `--max-actions` (`0` = unlimited, default `100`), `--max-budget-usd`, `--no-goal`, `--no-possible-actions`, `--no-other-inventory`, `--no-legend`, `--no-say`, `--log-prompts`, `--full-world-header`.
+
+## `milestone1` CLI
 
 ```bash
-PYTHONPATH=src /usr/local/bin/python3 -m city_eval.cli run --seed 42 --steps 15
-```
+# Run milestone1 with GUI (or add --headless --show-map)
+python3.11 -m milestone1.run --seed 42 --size 24 --agents 2 --steps 40
 
-Run headless in the terminal:
+# Run with baseline policy & ablations
+python3.11 -m milestone1.run run --seed 42 --policy greedy --no-possible-actions --headless
 
-```bash
-PYTHONPATH=src /usr/local/bin/python3 -m city_eval.cli run --seed 42 --steps 15 --headless
-```
+# Replay a recorded milestone1 log
+python3.11 -m milestone1.run replay --log milestone1/runs/<file>.jsonl
 
-Replay any recorded real trajectory in the 2.5D window:
-
-```bash
-PYTHONPATH=src /usr/local/bin/python3 -m city_eval.cli replay --log runs/<file>.jsonl
+# Analyze milestone1 logs
+python3.11 -m milestone1.run analyze milestone1/runs/<file>.jsonl
 ```

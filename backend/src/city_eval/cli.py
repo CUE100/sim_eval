@@ -4,13 +4,15 @@ import argparse
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from city_eval.sim.agent import DEFAULT_GOAL, AgentState, SimulationEngine, find_spawn_positions
-from city_eval.sim.gemini_policy import AVAILABLE_MODELS, DEFAULT_MODEL, GeminiPolicy
+from city_eval.sim.analyzer import analyze_run, format_report
+from city_eval.sim.baselines import GreedySurvivalPolicy, RandomPolicy
+from city_eval.sim.gemini_policy import AVAILABLE_MODELS, DEFAULT_MODEL, GeminiPolicy, build_world_reference
 from city_eval.sim.logger import TrajectoryLogger
 from city_eval.world.generator import generate_world
 from city_eval.world.types import WorldConfig
-from viewer.window import launch_live_run_window, launch_replay_window, launch_window
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -27,11 +29,20 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--width", type=int, default=256)
     run_cmd.add_argument("--height", type=int, default=192)
     run_cmd.add_argument("--agents", type=int, default=4)
+    run_cmd.add_argument("--policy", choices=("gemini", "random", "greedy"), default="gemini")
     run_cmd.add_argument("--min-interval", type=float, default=2.0)
     run_cmd.add_argument("--temperature", type=float, default=0.7)
     run_cmd.add_argument("--thinking", type=str, default="LOW")
     run_cmd.add_argument("--goal", type=str, default=DEFAULT_GOAL)
-    run_cmd.add_argument("--max-actions", type=int, default=0)
+    run_cmd.add_argument("--no-goal", action="store_true")
+    run_cmd.add_argument("--no-possible-actions", action="store_true")
+    run_cmd.add_argument("--no-other-inventory", action="store_true")
+    run_cmd.add_argument("--no-legend", action="store_true")
+    run_cmd.add_argument("--no-say", action="store_true")
+    run_cmd.add_argument("--log-prompts", action="store_true")
+    run_cmd.add_argument("--full-world-header", action="store_true")
+    run_cmd.add_argument("--max-actions", type=int, default=100, help="Max actions (0 = unlimited).")
+    run_cmd.add_argument("--max-budget-usd", type=float, default=0.0, help="Stop if est. API cost reaches cap (0 = off).")
     run_cmd.add_argument("--model", type=str, default=DEFAULT_MODEL)
     run_cmd.add_argument("--headless", action="store_true")
     run_cmd.add_argument("--out", type=Path, default=None)
@@ -40,6 +51,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     replay_cmd = subparsers.add_parser("replay")
     replay_cmd.add_argument("--log", type=Path, required=True)
+
+    analyze_cmd = subparsers.add_parser("analyze")
+    analyze_cmd.add_argument("logs", type=Path, nargs="+")
+    analyze_cmd.add_argument("--json", action="store_true")
 
     export_cmd = subparsers.add_parser("export")
     export_cmd.add_argument("--seed", type=int, default=42)
@@ -58,6 +73,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     if args.command == "view":
+        from viewer.window import launch_window
+
         launch_window(WorldConfig(width=args.width, height=args.height, seed=args.seed))
         return 0
 
@@ -68,41 +85,117 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "replay":
+        from viewer.window import launch_replay_window
+
         launch_replay_window(args.log)
+        return 0
+
+    if args.command == "analyze":
+        results = [analyze_run(p) for p in args.logs]
+        if args.json:
+            print(json.dumps(results if len(results) > 1 else results[0], indent=2))
+        else:
+            for idx, st in enumerate(results):
+                if idx:
+                    print()
+                print(format_report(st))
         return 0
 
     if args.command == "run":
         cfg = WorldConfig(width=args.width, height=args.height, seed=args.seed)
         world = generate_world(cfg)
         spawns = find_spawn_positions(world, count=max(1, args.agents))
+        goal = "" if args.no_goal else args.goal
+        include_possible = not args.no_possible_actions
+        include_other_inv = not args.no_other_inventory
+        include_legend = not args.no_legend
+        allow_say = not args.no_say
+
         agents = [
-            AgentState(agent_id=f"agent_{i + 1}", name=f"Agent-{i + 1}", x=sx, y=sy, goal=args.goal)
+            AgentState(agent_id=f"agent_{i + 1}", name=f"Agent-{i + 1}", x=sx, y=sy, goal=goal)
             for i, (sx, sy) in enumerate(spawns)
         ]
-        engine = SimulationEngine(world, agents)
+        engine = SimulationEngine(
+            world,
+            agents,
+            include_possible_actions=include_possible,
+            include_other_inventory=include_other_inv,
+            include_legend=include_legend,
+            allow_say=allow_say,
+        )
         think_lvl = None if args.thinking.strip().upper() in ("OFF", "NONE", "") else args.thinking.strip().upper()
-        policies = {
-            ag.agent_id: GeminiPolicy(
-                model=args.model,
-                temperature=args.temperature,
-                thinking_level=think_lvl,
-                min_interval_s=args.min_interval,
-            )
-            for ag in agents
+        policies: dict[str, Any] = {}
+        for i, ag in enumerate(agents):
+            if args.policy == "random":
+                policies[ag.agent_id] = RandomPolicy(seed=cfg.seed + i * 101)
+            elif args.policy == "greedy":
+                policies[ag.agent_id] = GreedySurvivalPolicy(seed=cfg.seed + i * 101)
+            else:
+                policies[ag.agent_id] = GeminiPolicy(
+                    model=args.model,
+                    temperature=args.temperature,
+                    thinking_level=think_lvl,
+                    min_interval_s=args.min_interval,
+                    include_possible_actions=include_possible,
+                    allow_say=allow_say,
+                    log_prompts=args.log_prompts,
+                )
+
+        model_label = policies[agents[0].agent_id].model
+        system_prompt = (
+            build_world_reference(include_possible_actions=include_possible, allow_say=allow_say)
+            if args.policy == "gemini"
+            else None
+        )
+        experiment_config = {
+            "policy": args.policy,
+            "model": model_label,
+            "temperature": args.temperature,
+            "thinking_level": think_lvl,
+            "min_interval_s": args.min_interval,
+            "max_actions": args.max_actions,
+            "max_budget_usd": args.max_budget_usd,
+            "goal": goal,
+            "include_possible_actions": include_possible,
+            "include_other_inventory": include_other_inv,
+            "include_legend": include_legend,
+            "allow_say": allow_say,
+            "log_prompts": args.log_prompts,
         }
         log_path = args.out or _default_log_path(cfg.seed)
 
         if not args.headless:
-            launch_live_run_window(engine, policies, max_actions=args.max_actions, log_path=log_path)
-            print(f"Saved trajectory log to {log_path}")
+            from viewer.window import launch_live_run_window
+
+            launch_live_run_window(
+                engine,
+                policies,
+                max_actions=args.max_actions,
+                max_budget_usd=args.max_budget_usd,
+                log_path=log_path,
+                experiment_config=experiment_config,
+                system_prompt=system_prompt,
+                include_full_world=args.full_world_header,
+            )
+            print(f"Saved trajectory log to {log_path}" if log_path.exists() else "No events recorded; skipped log file.")
             return 0
 
         actions_done = 0
         turn_idx = 0
-        with TrajectoryLogger(log_path) as logger:
-            logger.write_header(world, agents, args.model)
+        with TrajectoryLogger(log_path, include_full_world=args.full_world_header) as logger:
+            logger.write_header(
+                world,
+                agents,
+                model_label,
+                experiment_config=experiment_config,
+                system_prompt=system_prompt,
+            )
             try:
                 while engine.any_alive() and (args.max_actions <= 0 or actions_done < args.max_actions):
+                    if args.max_budget_usd > 0.0 and logger.total_cost_usd >= args.max_budget_usd:
+                        logger.set_status("budget_cap_reached")
+                        print(f"Reached budget cap (${args.max_budget_usd:.4f}). Stopping.")
+                        break
                     aid = engine.agent_order[turn_idx % len(engine.agent_order)]
                     turn_idx += 1
                     ag = engine.get_agent(aid)
@@ -114,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:
                     result = engine.step(
                         decision.action,
                         agent_id=aid,
+                        direction=decision.dir,
                         say=decision.say,
                         target=decision.target,
                         item=decision.item,
@@ -124,15 +218,17 @@ def main(argv: list[str] | None = None) -> int:
                     logger.write_step(obs, decision, result)
                     env = result.environment
                     say_str = f' | say="{decision.say}"' if decision.say else ""
+                    dir_str = f"({decision.dir})" if decision.dir else ""
                     print(
                         f"[{result.clock} | {env['season']}/{env['weather']} {env['temperature_c']:4.1f}C] "
-                        f"{ag.name:7s} {decision.action:13s} | HP={ag.health:5.1f} F={ag.food:5.1f} "
+                        f"{ag.name:7s} {decision.action + dir_str:18s} | HP={ag.health:5.1f} F={ag.food:5.1f} "
                         f"W={ag.water:5.1f} E={ag.energy:5.1f} (w{ag.wood}/s{ag.stone}/sd{ag.seeds}) | "
                         f"{result.outcome}{say_str} | {decision.latency_ms:5.0f}ms | {decision.reasoning}"
                     )
             except KeyboardInterrupt:
+                logger.set_status("interrupted")
                 print("\nStopped by user.")
-        print(f"Saved trajectory log to {log_path}")
+        print(f"Saved trajectory log to {log_path}" if log_path.exists() else "No events recorded; skipped log file.")
         return 0
 
     if args.command == "export":

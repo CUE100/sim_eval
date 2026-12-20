@@ -5,9 +5,11 @@
   "peak_hour": 14.0,
   "hypothermia_threshold_c": 4.0,
   "wind_chill_max_c": 9.0,
-  "heat_diffusion_steps": 6,
-  "heat_decay": 0.72,
+  "heat_diffusion_steps": 8,
+  "heat_decay": 0.76,
   "weather_window_s": 10800,
+  "oversatiation_threshold": 90.0,
+  "oversatiation_energy_penalty": 4.0,
   "weather_states": [
     { "name": "clear", "weight": 0.45, "temp_delta_c": 1.0, "wind_speed": 0.35, "wet": false },
     { "name": "breeze", "weight": 0.25, "temp_delta_c": -1.0, "wind_speed": 0.75, "wet": false },

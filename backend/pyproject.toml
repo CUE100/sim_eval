@@ -3,14 +3,15 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "city-eval"
-version = "0.1.0"
-description = "Deterministic 2.5D natural world simulation environment for empirical AI agent behavioral evaluation."
+name = "city-eval-backend"
+version = "0.2.0"
+description = "Core backend simulation engine for city_eval."
 requires-python = ">=3.11"
-dependencies = ["pygame-ce>=2.5"]
+dependencies = []
 
-[project.scripts]
-city-eval = "city_eval.cli:main"
+[project.optional-dependencies]
+viewer = ["pygame-ce>=2.5"]
+http = ["certifi>=2024.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

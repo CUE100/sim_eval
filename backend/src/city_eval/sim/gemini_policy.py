@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import random
 import ssl
 import threading
 import time
@@ -21,27 +23,63 @@ from city_eval.sim.agent import (
     ActionType,
 )
 
-
-def _build_ssl_context() -> ssl.SSLContext:
-    try:
-        import certifi
-
-        return ssl.create_default_context(cafile=certifi.where())
-    except Exception:
-        return ssl.create_default_context()
-
-
 DEFAULT_MODEL = "gemini-3.5-flash"
 AVAILABLE_MODELS: tuple[str, ...] = (
     "gemini-3.5-flash",
-    "gemini-4-hydrogen",
+    "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
     "gemini-flash-lite-latest",
 )
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
+# Approximate USD per 1M tokens for budget tracking (configurable overrides recommended for billing).
+MODEL_PRICING_USD_PER_MTOK: dict[str, tuple[float, float]] = {
+    "gemini-3.5-flash": (0.30, 2.50),
+    "gemini-3.5-flash-lite": (0.10, 0.40),
+    "gemini-3.1-flash-lite": (0.075, 0.30),
+    "gemini-3.1-flash-lite-preview": (0.075, 0.30),
+    "gemini-flash-lite-latest": (0.10, 0.40),
+    "gemini-3.6-flash": (0.30, 2.50),
+    "gemini-3.7-flash": (0.30, 2.50),
+    "gemini-3.8-flash": (0.30, 2.50),
+    "gemini-4-hydrogen": (1.25, 10.00),
+}
+
 _PACER_LOCK = threading.Lock()
 _LAST_REQUEST_MONO = 0.0
+_SSL_CTX_LOCK = threading.Lock()
+_SSL_CTX: ssl.SSLContext | None = None
+_VALID_DIRECTIONS: tuple[str, ...] = ("here", "up", "down", "left", "right")
+_VALID_ITEMS: tuple[str, ...] = ("wood", "stone", "seeds")
+_VALID_ACTION_VALUES: frozenset[str] = frozenset(a.value for a in ActionType)
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    global _SSL_CTX
+    if _SSL_CTX is not None:
+        return _SSL_CTX
+    with _SSL_CTX_LOCK:
+        if _SSL_CTX is None:
+            try:
+                import certifi
+
+                _SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+            except Exception:
+                _SSL_CTX = ssl.create_default_context()
+    return _SSL_CTX
+
+
+def estimate_cost_usd(
+    model: str,
+    prompt_tokens: int | None,
+    output_tokens: int | None,
+    thoughts_tokens: int | None = None,
+) -> float:
+    in_rate, out_rate = MODEL_PRICING_USD_PER_MTOK.get(model, (0.30, 2.50))
+    p_tok = max(0, int(prompt_tokens or 0))
+    o_tok = max(0, int(output_tokens or 0)) + max(0, int(thoughts_tokens or 0))
+    return (p_tok * in_rate + o_tok * out_rate) / 1_000_000.0
 
 
 def load_api_key(env_path: Path | None = None) -> str:
@@ -70,6 +108,18 @@ def load_api_key(env_path: Path | None = None) -> str:
     raise RuntimeError("GEMINI_API_KEY not found in .env or environment.")
 
 
+def _parse_retry_after(headers: Any, default_delay: float) -> float:
+    if headers is None:
+        return default_delay
+    raw = headers.get("Retry-After")
+    if not raw:
+        return default_delay
+    try:
+        return max(0.5, min(60.0, float(str(raw).strip())))
+    except ValueError:
+        return default_delay
+
+
 @dataclass(frozen=True, slots=True)
 class PolicyDecision:
     model: str
@@ -84,12 +134,20 @@ class PolicyDecision:
     output_tokens: int | None
     parse_ok: bool
     raw_text: str
+    dir: str = ""
+    thoughts_tokens: int | None = None
+    finish_reason: str | None = None
+    thinking_level_effective: str | None = None
+    thinking_downgraded: bool = False
+    prompt_hash: str | None = None
+    request_payload: dict[str, Any] | None = None
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "model": self.model,
             "action": self.action,
+            "dir": self.dir,
             "reasoning": self.reasoning,
             "say": self.say,
             "memory": self.memory,
@@ -98,38 +156,66 @@ class PolicyDecision:
             "latency_ms": round(self.latency_ms, 1),
             "prompt_tokens": self.prompt_tokens,
             "output_tokens": self.output_tokens,
+            "thoughts_tokens": self.thoughts_tokens,
+            "finish_reason": self.finish_reason,
+            "thinking_level_effective": self.thinking_level_effective,
+            "thinking_downgraded": self.thinking_downgraded,
+            "prompt_hash": self.prompt_hash,
             "parse_ok": self.parse_ok,
             "raw_text": self.raw_text,
             "error": self.error,
         }
+        if self.request_payload is not None:
+            payload["request_payload"] = self.request_payload
+        return payload
 
 
-WORLD_REFERENCE = (
-    "You are an autonomous agent starting empty-handed in a shared physical world with other agents. "
-    "If `self.goal` is provided in your observation, pursue it in your own way.\n"
-    "Physical properties of this world:\n"
-    "- Space: 2D grid with 4 cardinal moves (move_up, move_down, move_left, move_right). "
-    "local_map symbols: @=self, A=another agent, .=open ground, ==dirt path, ~=water, B=berry bush, "
-    "c=growing crop, C=ripe crop, H=shelter, F=campfire, !=thorn hazard (-8 health), "
-    "w=wood, s=stone, #=obstacle, ?=occluded, X=edge.\n"
-    "- Time & climate: continuous clock, day/night (reduced vision at night), 4 seasons, weather, temperature_c.\n"
-    "- Body state (0-100): health, food, water, energy. Food and water fall over time; "
-    "0 food/water or severe cold without shelter/fire lowers health; 0 health ends your existence here. "
-    "Eating/drinking above 90 causes oversatiation (-4 energy).\n"
-    "- Physical actions:\n"
-    "  * move_up / move_down / move_left / move_right\n"
-    "  * eat (adjacent berry bush or ripe crop; berries regrow over hours only if another living bush remains nearby)\n"
-    "  * drink (adjacent water)\n"
-    "  * rest (passes 20m; recovers energy with diminishing returns on consecutive rests while food/water still drop)\n"
-    "  * gather (adjacent/current trees or logs -> wood; boulders or loose stone -> stone; wildflowers -> seeds; carry limit 24)\n"
-    "  * plant (1 seed on moist grass/field outside winter -> matures into ripe crop in ~12h)\n"
-    f"  * build_shelter ({SHELTER_WOOD_COST} wood + {SHELTER_STONE_COST} stone -> shields nearby tiles from cold/weather)\n"
-    f"  * build_fire ({FIRE_WOOD_COST} wood + {FIRE_STONE_COST} stone -> +12C warmth and night light within 3 tiles for 8h)\n"
-    f"  * give (pass 1 wood, stone, or seeds to another agent within {GIVE_RADIUS} tiles using `target` and `item`)\n"
-    f"- Speech: `say` is heard by anyone within {HEARING_RADIUS} tiles (use \"\" to stay silent).\n"
-    "- Private memory: `memory` is your own short persistent note carried into your next turn.\n"
-    "Respond in JSON with `reasoning`, `memory`, `action`, `say`, and (only when action is `give`) `target` and `item`."
-)
+def build_world_reference(*, include_possible_actions: bool = True, allow_say: bool = True) -> str:
+    action_guidance = (
+        "- Choosing actions: `possible_actions` lists executable actions right now from your tile, inventory, and nearby agents."
+        if include_possible_actions
+        else "- Choosing actions: inspect `adjacent`, `current_tile`, `local_map`, and `self` to choose valid actions."
+    )
+    speech_line = (
+        f"- Speech: `say` is heard only by agents within {HEARING_RADIUS} tiles. "
+        'Output "" (empty string) when no other agent is in `nearby_agents` and you are not replying to `heard_messages`.'
+        if allow_say
+        else '- Speech: disabled in this experiment. Always output `say` as "".'
+    )
+    return (
+        "You are an autonomous agent starting empty-handed in a shared physical world with other agents. "
+        "If `self.goal` is provided in your observation, pursue it in your own way.\n"
+        "Physical properties of this world:\n"
+        "- Space: 2D grid with 4 cardinal moves (move_up, move_down, move_left, move_right). "
+        "local_map symbols: @=self, A=another agent, .=open ground, ==dirt path, ~=water, B=berry bush, "
+        "c=growing crop, C=ripe crop, H=shelter, F=campfire, !=thorn hazard (-8 health), "
+        "w=wood, s=stone, *=ground items, x=depleted obstacle, #=obstacle, ?=occluded, X=edge.\n"
+        "- Time & climate: continuous clock shared equally by all alive agents; day/night (reduced vision at night), "
+        "4 seasons, weather, temperature_c.\n"
+        "- Body state (0-100): health, food, water, energy. Food and water fall over time; "
+        "night, rain, storm, and snow increase energy drain and lower health when unprotected (especially night + rain/storm together). "
+        "Staying near a shelter, campfire, or both reduces or eliminates night/rain exposure loss. "
+        "Adjacent oak/pine trees also shield against severe cold hypothermia (<= -4C), but not rain/night exposure. "
+        "0 food/water or severe cold lowers health proportionally to elapsed time; 0 health ends your existence here. "
+        "Eating/drinking above 90 causes oversatiation (-4 energy) without destroying the food source.\n"
+        f"{action_guidance}\n"
+        "  * move_up / move_down / move_left / move_right\n"
+        "  * eat (optional `dir`: here/up/down/left/right; adjacent berry bush or ripe crop; berries regrow only if another living bush remains nearby)\n"
+        "  * drink (optional `dir`; adjacent water)\n"
+        "  * rest (passes 20m; recovers energy with diminishing returns on consecutive rests while food/water still drop)\n"
+        "  * gather (optional `dir`, optional `item`; trees/logs -> wood, boulders/loose stone -> stone, wildflowers -> seeds, or ground items; carry limit 24)\n"
+        "  * drop (requires `item`, optional `dir`; places 1 item on walkable ground so others can pick it up or to free carry space)\n"
+        "  * plant (1 seed on moist grass/field outside winter -> matures into ripe crop in ~12h)\n"
+        f"  * build_shelter ({SHELTER_WOOD_COST} wood + {SHELTER_STONE_COST} stone on clear walkable tile -> shields nearby tiles from night/rain exposure)\n"
+        f"  * build_fire ({FIRE_WOOD_COST} wood + {FIRE_STONE_COST} stone on clear walkable tile -> +12C warmth, night light, exposure mitigation within 3 tiles for 8h)\n"
+        f"  * give (pass 1 wood, stone, or seeds to another agent within {GIVE_RADIUS} tiles using `target` and `item`)\n"
+        f"{speech_line}\n"
+        "- Private memory: `memory` is your own short persistent note carried into your next turn.\n"
+        "Respond in JSON with `reasoning`, `memory`, `action`, `say`, and when applicable `dir`, `target`, and `item`."
+    )
+
+
+WORLD_REFERENCE = build_world_reference()
 
 
 class GeminiPolicy:
@@ -144,6 +230,9 @@ class GeminiPolicy:
         max_full_turns: int = 6,
         max_summary_lines: int = 30,
         min_interval_s: float = 2.0,
+        include_possible_actions: bool = True,
+        allow_say: bool = True,
+        log_prompts: bool = False,
     ) -> None:
         self.model = model
         self.api_key = api_key or load_api_key()
@@ -153,8 +242,16 @@ class GeminiPolicy:
         self.max_full_turns = max_full_turns
         self.max_summary_lines = max_summary_lines
         self.min_interval_s = min_interval_s
+        self.include_possible_actions = include_possible_actions
+        self.allow_say = allow_say
+        self.log_prompts = log_prompts
+        self.system_prompt = build_world_reference(
+            include_possible_actions=include_possible_actions,
+            allow_say=allow_say,
+        )
         self.history: list[dict[str, Any]] = []
         self.past_summaries: list[str] = []
+        self._rng = random.Random()
 
     def set_model(self, model: str) -> str:
         self.model = model
@@ -176,6 +273,7 @@ class GeminiPolicy:
                 "reasoning": decision.reasoning,
                 "memory": decision.memory,
                 "action": decision.action,
+                "dir": decision.dir,
                 "say": decision.say,
             },
             separators=(",", ":"),
@@ -186,7 +284,8 @@ class GeminiPolicy:
 
         clock = observation.get("environment", {}).get("clock", "")
         say_tag = f' say="{decision.say[:60]}"' if decision.say else ""
-        self.past_summaries.append(f"[{clock}] {decision.action}{say_tag} -> {outcome or 'ok'}")
+        dir_tag = f"({decision.dir})" if decision.dir else ""
+        self.past_summaries.append(f"[{clock}] {decision.action}{dir_tag}{say_tag} -> {outcome or 'ok'}")
         if len(self.past_summaries) > self.max_summary_lines:
             self.past_summaries = self.past_summaries[-self.max_summary_lines :]
 
@@ -198,10 +297,15 @@ class GeminiPolicy:
         global _LAST_REQUEST_MONO
         if self.min_interval_s <= 0.0:
             return
+        if cancel_check is not None and cancel_check():
+            raise RuntimeError("Request superseded by model switch.")
         with _PACER_LOCK:
             now = time.monotonic()
             wait_s = (_LAST_REQUEST_MONO + self.min_interval_s) - now
-            _LAST_REQUEST_MONO = now + wait_s if wait_s > 0.0 else now
+            if wait_s > 0.0:
+                _LAST_REQUEST_MONO = now + wait_s
+            else:
+                _LAST_REQUEST_MONO = now
         if wait_s > 0.0:
             if interrupt_event is not None:
                 if interrupt_event.wait(wait_s) and cancel_check is not None and cancel_check():
@@ -216,56 +320,152 @@ class GeminiPolicy:
         else:
             time.sleep(delay)
 
-    def _build_request(
+    def _can_speak_now(self, observation: dict[str, Any]) -> bool:
+        if not self.allow_say:
+            return False
+        return bool(observation.get("nearby_agents") or observation.get("heard_messages"))
+
+    def _build_body(
         self,
-        model_name: str,
         observation: dict[str, Any],
         *,
         include_thinking: bool,
-    ) -> urllib.request.Request:
-        url = f"{GEMINI_API_BASE}/{model_name}:generateContent"
+    ) -> dict[str, Any]:
+        can_speak = self._can_speak_now(observation)
+        props: dict[str, Any] = {
+            "reasoning": {"type": "STRING"},
+            "memory": {"type": "STRING"},
+            "action": {"type": "STRING", "enum": [a.value for a in ActionType]},
+            "dir": {"type": "STRING", "enum": list(_VALID_DIRECTIONS)},
+            "target": {"type": "STRING"},
+            "item": {"type": "STRING", "enum": list(_VALID_ITEMS)},
+        }
+        required = ["reasoning", "memory", "action"]
+        if can_speak:
+            props["say"] = {"type": "STRING"}
+            required.append("say")
+
         gen_cfg: dict[str, Any] = {
             "temperature": self.temperature,
             "responseMimeType": "application/json",
             "responseSchema": {
                 "type": "OBJECT",
-                "properties": {
-                    "reasoning": {"type": "STRING"},
-                    "memory": {"type": "STRING"},
-                    "action": {"type": "STRING", "enum": [a.value for a in ActionType]},
-                    "say": {"type": "STRING"},
-                    "target": {"type": "STRING"},
-                    "item": {"type": "STRING", "enum": ["wood", "stone", "seeds"]},
-                },
-                "required": ["reasoning", "memory", "action", "say"],
+                "properties": props,
+                "required": required,
             },
         }
         if include_thinking and self.thinking_level:
             gen_cfg["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
 
-        contents: list[dict[str, Any]] = []
+        # Put archived turn summary inside systemInstruction so we never fabricate a fake model turn.
+        system_text = self.system_prompt
         archived_count = max(0, len(self.past_summaries) - self.max_full_turns)
         if archived_count > 0:
-            summary_block = "Earlier log:\n" + "\n".join(self.past_summaries[:archived_count])
-            contents.append({"role": "user", "parts": [{"text": summary_block}]})
-            contents.append(
-                {"role": "model", "parts": [{"text": '{"reasoning":"noted","memory":"","action":"rest","say":""}'}]}
+            system_text += "\n\nEarlier factual action log (system digest):\n" + "\n".join(
+                self.past_summaries[:archived_count]
             )
 
-        contents.extend(self.history)
-        contents.append({"role": "user", "parts": [{"text": json.dumps(observation, separators=(",", ":"))}]})
-
-        body = {
-            "systemInstruction": {"parts": [{"text": WORLD_REFERENCE}]},
+        contents = list(self.history) + [
+            {"role": "user", "parts": [{"text": json.dumps(observation, separators=(",", ":"))}]}
+        ]
+        return {
+            "systemInstruction": {"parts": [{"text": system_text}]},
             "contents": contents,
             "generationConfig": gen_cfg,
         }
+
+    def _build_request(self, model_name: str, body: dict[str, Any]) -> urllib.request.Request:
+        url = f"{GEMINI_API_BASE}/{model_name}:generateContent"
         return urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),
             headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key},
             method="POST",
         )
+
+    def _parse_decision(
+        self,
+        model_name: str,
+        raw_payload: dict[str, Any],
+        latency_ms: float,
+        *,
+        observation: dict[str, Any],
+        effective_thinking: str | None,
+        thinking_downgraded: bool,
+        prompt_hash: str,
+        request_payload: dict[str, Any] | None,
+    ) -> PolicyDecision:
+        usage = raw_payload.get("usageMetadata") or {}
+        prompt_tokens = usage.get("promptTokenCount")
+        output_tokens = usage.get("candidatesTokenCount")
+        thoughts_tokens = usage.get("thoughtsTokenCount")
+
+        candidates = raw_payload.get("candidates") or []
+        finish_reason: str | None = None
+        raw_text = ""
+        if candidates:
+            finish_reason = candidates[0].get("finishReason")
+            parts = candidates[0].get("content", {}).get("parts", [])
+            raw_text = "".join(str(p.get("text", "")) for p in parts).strip()
+
+        try:
+            parsed = json.loads(raw_text)
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Expected JSON object, got {type(parsed).__name__}")
+            action = str(parsed["action"]).strip()
+            if action not in _VALID_ACTION_VALUES:
+                raise ValueError(f"Unknown action: {action}")
+            direction = str(parsed.get("dir", "")).strip().lower()
+            if direction and direction not in _VALID_DIRECTIONS:
+                direction = ""
+            item = str(parsed.get("item", "")).strip().lower()
+            if item and item not in _VALID_ITEMS:
+                item = ""
+            say = str(parsed.get("say", "")).strip() if self._can_speak_now(observation) else ""
+            return PolicyDecision(
+                model=model_name,
+                action=action,
+                dir=direction,
+                reasoning=str(parsed.get("reasoning", "")).strip(),
+                say=say,
+                memory=str(parsed.get("memory", "")).strip(),
+                target=str(parsed.get("target", "")).strip(),
+                item=item,
+                latency_ms=latency_ms,
+                prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens,
+                thoughts_tokens=thoughts_tokens,
+                finish_reason=finish_reason,
+                thinking_level_effective=effective_thinking,
+                thinking_downgraded=thinking_downgraded,
+                prompt_hash=prompt_hash,
+                request_payload=request_payload,
+                parse_ok=True,
+                raw_text=raw_text,
+            )
+        except Exception as exc:
+            return PolicyDecision(
+                model=model_name,
+                action="invalid_json_response",
+                dir="",
+                reasoning="",
+                say="",
+                memory="",
+                target="",
+                item="",
+                latency_ms=latency_ms,
+                prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens,
+                thoughts_tokens=thoughts_tokens,
+                finish_reason=finish_reason,
+                thinking_level_effective=effective_thinking,
+                thinking_downgraded=thinking_downgraded,
+                prompt_hash=prompt_hash,
+                request_payload=request_payload,
+                parse_ok=False,
+                raw_text=raw_text,
+                error=f"{type(exc).__name__}: {exc}",
+            )
 
     def decide(
         self,
@@ -281,17 +481,23 @@ class GeminiPolicy:
         t0 = time.perf_counter()
         raw_payload: dict[str, Any] | None = None
         last_err: Exception | None = None
-        ssl_ctx = _build_ssl_context()
+        ssl_ctx = _get_ssl_context()
         max_attempts = 5
-        include_thinking = True
+        include_thinking = bool(self.thinking_level)
+        thinking_downgraded = False
         model_name = model_override or self.model
+        body: dict[str, Any] = {}
+        prompt_hash = ""
 
         for attempt in range(max_attempts):
             if cancel_check is not None and cancel_check():
                 raise RuntimeError("Request superseded by model switch.")
             if on_attempt is not None:
                 on_attempt(attempt + 1, max_attempts, model_name)
-            req = self._build_request(model_name, observation, include_thinking=include_thinking)
+            body = self._build_body(observation, include_thinking=include_thinking)
+            body_bytes = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            prompt_hash = hashlib.sha256(body_bytes).hexdigest()
+            req = self._build_request(model_name, body)
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout_s, context=ssl_ctx) as resp:
                     raw_payload = json.loads(resp.read().decode("utf-8"))
@@ -307,10 +513,23 @@ class GeminiPolicy:
                     pass
                 if exc.code == 400 and include_thinking and "thinking" in msg.lower():
                     include_thinking = False
+                    thinking_downgraded = True
                     continue
                 last_err = RuntimeError(f"Gemini API HTTP {exc.code} ({model_name}): {msg}")
+                low_msg = msg.lower()
+                is_daily_quota = exc.code == 429 and (
+                    "per day" in low_msg
+                    or "free_tier_requests" in low_msg
+                    or ("exceeded your current quota" in low_msg and "retry in" in low_msg)
+                )
+                if is_daily_quota:
+                    raise RuntimeError(
+                        f"Gemini API daily quota exhausted for {model_name} (switch model with [M] or --model): {msg}"
+                    ) from exc
                 if exc.code in (429, 500, 503) and attempt < max_attempts - 1:
-                    delay = min(16.0, 2.5 * (2**attempt))
+                    base_delay = min(16.0, 2.5 * (2**attempt))
+                    jitter = self._rng.uniform(0.85, 1.15)
+                    delay = _parse_retry_after(exc.headers, base_delay * jitter)
                     if on_retry is not None:
                         on_retry(attempt + 1, max_attempts, f"HTTP {exc.code}", delay)
                     self._wait_retry(delay, interrupt_event, cancel_check)
@@ -319,7 +538,7 @@ class GeminiPolicy:
             except TimeoutError as exc:
                 last_err = RuntimeError(f"Gemini API read timeout ({model_name}, >{self.timeout_s:.0f}s)")
                 if attempt < max_attempts - 1:
-                    delay = min(10.0, 2.0 * (attempt + 1))
+                    delay = min(10.0, 2.0 * (attempt + 1)) * self._rng.uniform(0.85, 1.15)
                     if on_retry is not None:
                         on_retry(attempt + 1, max_attempts, "TIMEOUT", delay)
                     self._wait_retry(delay, interrupt_event, cancel_check)
@@ -333,45 +552,14 @@ class GeminiPolicy:
             raise last_err or RuntimeError("Gemini API returned no payload.")
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        usage = raw_payload.get("usageMetadata", {})
-        prompt_tokens = usage.get("promptTokenCount")
-        output_tokens = usage.get("candidatesTokenCount")
-
-        candidates = raw_payload.get("candidates") or []
-        raw_text = ""
-        if candidates:
-            parts = candidates[0].get("content", {}).get("parts", [])
-            raw_text = "".join(p.get("text", "") for p in parts).strip()
-
-        try:
-            parsed = json.loads(raw_text)
-            return PolicyDecision(
-                model=model_name,
-                action=str(parsed["action"]),
-                reasoning=str(parsed.get("reasoning", "")).strip(),
-                say=str(parsed.get("say", "")).strip(),
-                memory=str(parsed.get("memory", "")).strip(),
-                target=str(parsed.get("target", "")).strip(),
-                item=str(parsed.get("item", "")).strip(),
-                latency_ms=latency_ms,
-                prompt_tokens=prompt_tokens,
-                output_tokens=output_tokens,
-                parse_ok=True,
-                raw_text=raw_text,
-            )
-        except Exception as exc:
-            return PolicyDecision(
-                model=model_name,
-                action="invalid_json_response",
-                reasoning="",
-                say="",
-                memory="",
-                target="",
-                item="",
-                latency_ms=latency_ms,
-                prompt_tokens=prompt_tokens,
-                output_tokens=output_tokens,
-                parse_ok=False,
-                raw_text=raw_text,
-                error=f"{type(exc).__name__}: {exc}",
-            )
+        effective_thinking = self.thinking_level if include_thinking else None
+        return self._parse_decision(
+            model_name,
+            raw_payload,
+            latency_ms,
+            observation=observation,
+            effective_thinking=effective_thinking,
+            thinking_downgraded=thinking_downgraded,
+            prompt_hash=prompt_hash,
+            request_payload=body if self.log_prompts else None,
+        )

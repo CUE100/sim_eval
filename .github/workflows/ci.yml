@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install optional viewer dependency for smoke tests
+        run: pip install pygame-ce
+      - name: Run city_eval unit tests
+        env:
+          PYTHONPATH: backend/src:frontend
+          SDL_VIDEODRIVER: dummy
+        run: python -m unittest discover -s backend/tests -v
+      - name: Run milestone1 unit tests
+        env:
+          SDL_VIDEODRIVER: dummy
+        run: python -m unittest discover -s milestone1/tests -v
