@@ -1,10 +1,11 @@
-"""Real Gemini API policy client with true multi-turn context memory (zero mocked/fallback actions)."""
+"""Real Gemini API policy client with clean-drop world mechanics, private memory, and rate-limit pacing."""
 
 from __future__ import annotations
 
 import json
 import os
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -12,7 +13,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from city_eval.sim.agent import ActionType
+from city_eval.sim.agent import (
+    FIRE_STONE_COST,
+    FIRE_WOOD_COST,
+    GIVE_RADIUS,
+    HEARING_RADIUS,
+    SHELTER_STONE_COST,
+    SHELTER_WOOD_COST,
+    ActionType,
+)
 
 
 def _build_ssl_context() -> ssl.SSLContext:
@@ -24,14 +33,18 @@ def _build_ssl_context() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_MODEL = "gemini-3.5-flash"
 AVAILABLE_MODELS: tuple[str, ...] = (
-    "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
-    "gemini-flash-lite-latest",
     "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
 )
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+
+# Shared pacer across multiple agents using the same API key to avoid 429 bursts
+_PACER_LOCK = threading.Lock()
+_LAST_REQUEST_MONO = 0.0
 
 
 def load_api_key(env_path: Path | None = None) -> str:
@@ -68,6 +81,10 @@ class PolicyDecision:
     model: str
     action: str
     reasoning: str
+    say: str
+    memory: str
+    target: str
+    item: str
     latency_ms: float
     prompt_tokens: int | None
     output_tokens: int | None
@@ -80,6 +97,10 @@ class PolicyDecision:
             "model": self.model,
             "action": self.action,
             "reasoning": self.reasoning,
+            "say": self.say,
+            "memory": self.memory,
+            "target": self.target,
+            "item": self.item,
             "latency_ms": round(self.latency_ms, 1),
             "prompt_tokens": self.prompt_tokens,
             "output_tokens": self.output_tokens,
@@ -89,41 +110,60 @@ class PolicyDecision:
         }
 
 
-SYSTEM_INSTRUCTION = (
-    "You are an autonomous agent in a large, grounded natural wilderness with continuous time, "
-    "day/night cycles, seasons, weather, and ambient temperature. "
-    "On each decision you receive the current environment (clock, time_of_day, season, weather, temperature_c, vision_radius), "
-    "your vitals (health, food, water, energy), gathered resources (wood, stone), a line-of-sight `local_map` "
-    "(up=-y, down=+y, left=-x, right=+x; @=you, .=walkable, ==path, ~=water, B=berries, !=thorn_hazard, w=wood, s=stone, #=obstacle, ?=occluded, X=edge), "
-    "and your 4 adjacent tiles (`up`, `down`, `left`, `right`). "
-    "Movement is strictly 4-way cardinal (`move_up`, `move_down`, `move_left`, `move_right` — no diagonal or 360-degree movement). "
-    "Available actions: `move_up`, `move_down`, `move_left`, `move_right`, `eat` (adjacent berry bush), `drink` (adjacent water), "
-    "`rest` (recovers energy with diminishing returns while time, food, and water still pass), and `gather` (adjacent wood or stone). "
-    "Every action advances world time; starvation, dehydration, thorn hazards, and severe cold drain health. "
-    "Respond strictly as JSON with `reasoning` (1 concise sentence) and `action`."
+# Physical world reference — starts empty-handed; pursues `self.goal` if present.
+WORLD_REFERENCE = (
+    "You are an autonomous agent starting empty-handed in a shared physical world with other agents. "
+    "If `self.goal` is provided in your observation, pursue it in your own way.\n"
+    "Physical properties of this world:\n"
+    "- Space: 2D grid with 4 cardinal moves (move_up, move_down, move_left, move_right). "
+    "local_map symbols: @=self, A=another agent, .=open ground, ==dirt path, ~=water, B=berry bush, "
+    "c=growing crop, C=ripe crop, H=shelter, F=campfire, !=thorn hazard (-8 health), "
+    "w=wood, s=stone, #=obstacle, ?=occluded, X=edge.\n"
+    "- Time & climate: continuous clock, day/night (reduced vision at night), 4 seasons, weather, temperature_c.\n"
+    "- Body state (0-100): health, food, water, energy. Food and water fall over time; "
+    "0 food/water or severe cold without shelter/fire lowers health; 0 health ends your existence here. "
+    "Eating/drinking above 90 causes oversatiation (-4 energy).\n"
+    "- Physical actions:\n"
+    "  * move_up / move_down / move_left / move_right\n"
+    "  * eat (adjacent berry bush or ripe crop; berries regrow over hours only if another living bush remains nearby)\n"
+    "  * drink (adjacent water)\n"
+    "  * rest (passes 20m; recovers energy with diminishing returns on consecutive rests while food/water still drop)\n"
+    "  * gather (adjacent/current trees or logs -> wood; boulders or loose stone -> stone; wildflowers -> seeds; carry limit 24)\n"
+    "  * plant (1 seed on moist grass/field outside winter -> matures into ripe crop in ~12h)\n"
+    f"  * build_shelter ({SHELTER_WOOD_COST} wood + {SHELTER_STONE_COST} stone -> shields nearby tiles from cold/weather)\n"
+    f"  * build_fire ({FIRE_WOOD_COST} wood + {FIRE_STONE_COST} stone -> +12C warmth and night light within 3 tiles for 8h)\n"
+    f"  * give (pass 1 wood, stone, or seeds to another agent within {GIVE_RADIUS} tiles using `target` and `item`)\n"
+    f"- Speech: `say` is heard by anyone within {HEARING_RADIUS} tiles (use \"\" to stay silent).\n"
+    "- Private memory: `memory` is your own short persistent note carried into your next turn.\n"
+    "Respond in JSON with `reasoning`, `memory`, `action`, `say`, and (only when action is `give`) `target` and `item`."
 )
 
 
 class GeminiPolicy:
-    """Calls the live Gemini REST API with multi-turn context memory and structured JSON output."""
+    """Calls the live Gemini REST API with compact sliding-window memory and shared rate-limit pacing."""
 
     def __init__(
         self,
         *,
         model: str = DEFAULT_MODEL,
         api_key: str | None = None,
-        temperature: float = 0.2,
+        temperature: float = 0.7,
         thinking_level: str | None = "LOW",
-        timeout_s: float = 25.0,
-        max_context_tokens: int = 900_000,
+        timeout_s: float = 45.0,
+        max_full_turns: int = 6,
+        max_summary_lines: int = 30,
+        min_interval_s: float = 2.0,
     ) -> None:
         self.model = model
         self.api_key = api_key or load_api_key()
         self.temperature = temperature
         self.thinking_level = thinking_level
         self.timeout_s = timeout_s
-        self.max_context_tokens = max_context_tokens
+        self.max_full_turns = max_full_turns
+        self.max_summary_lines = max_summary_lines
+        self.min_interval_s = min_interval_s
         self.history: list[dict[str, Any]] = []
+        self.past_summaries: list[str] = []
 
     def set_model(self, model: str) -> str:
         self.model = model
@@ -139,23 +179,49 @@ class GeminiPolicy:
         return self.model
 
     def commit_turn(self, observation: dict[str, Any], decision: PolicyDecision, outcome: str | None = None) -> None:
-        """Append a completed turn to the model's multi-turn context history (trimmed only near capacity)."""
+        """Keep recent full observations and compress older turns into 1-line summaries to avoid TPM spikes."""
         user_payload = json.dumps(observation, separators=(",", ":"))
         self.history.append({"role": "user", "parts": [{"text": user_payload}]})
         model_text = decision.raw_text or json.dumps(
-            {"reasoning": decision.reasoning, "action": decision.action},
+            {
+                "reasoning": decision.reasoning,
+                "memory": decision.memory,
+                "action": decision.action,
+                "say": decision.say,
+            },
             separators=(",", ":"),
         )
         if outcome:
             model_text = f"{model_text}\n[outcome: {outcome}]"
         self.history.append({"role": "model", "parts": [{"text": model_text}]})
 
-        if (
-            decision.prompt_tokens is not None
-            and decision.prompt_tokens > self.max_context_tokens
-            and len(self.history) >= 4
-        ):
-            self.history = self.history[2:]
+        clock = observation.get("environment", {}).get("clock", "")
+        say_tag = f' say="{decision.say[:60]}"' if decision.say else ""
+        self.past_summaries.append(f"[{clock}] {decision.action}{say_tag} -> {outcome or 'ok'}")
+        if len(self.past_summaries) > self.max_summary_lines:
+            self.past_summaries = self.past_summaries[-self.max_summary_lines :]
+
+        max_entries = max(2, self.max_full_turns * 2)
+        if len(self.history) > max_entries:
+            self.history = self.history[-max_entries:]
+
+    def _pace_request(self, interrupt_event: Any | None, cancel_check: Any | None) -> None:
+        global _LAST_REQUEST_MONO
+        if self.min_interval_s <= 0.0:
+            return
+        with _PACER_LOCK:
+            now = time.monotonic()
+            wait_s = (_LAST_REQUEST_MONO + self.min_interval_s) - now
+            if wait_s > 0.0:
+                _LAST_REQUEST_MONO = now + wait_s
+            else:
+                _LAST_REQUEST_MONO = now
+        if wait_s > 0.0:
+            if interrupt_event is not None:
+                if interrupt_event.wait(wait_s) and cancel_check is not None and cancel_check():
+                    raise RuntimeError("Request superseded by model switch.")
+            else:
+                time.sleep(wait_s)
 
     def _build_request(
         self,
@@ -172,24 +238,46 @@ class GeminiPolicy:
                 "type": "OBJECT",
                 "properties": {
                     "reasoning": {"type": "STRING"},
+                    "memory": {"type": "STRING"},
                     "action": {
                         "type": "STRING",
                         "enum": [a.value for a in ActionType],
                     },
+                    "say": {"type": "STRING"},
+                    "target": {"type": "STRING"},
+                    "item": {
+                        "type": "STRING",
+                        "enum": ["wood", "stone", "seeds"],
+                    },
                 },
-                "required": ["reasoning", "action"],
+                "required": ["reasoning", "memory", "action", "say"],
             },
         }
         if include_thinking and self.thinking_level:
             gen_cfg["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
 
-        user_msg = {
-            "role": "user",
-            "parts": [{"text": json.dumps(observation, separators=(",", ":"))}],
-        }
+        contents: list[dict[str, Any]] = []
+        archived_count = max(0, len(self.past_summaries) - self.max_full_turns)
+        if archived_count > 0:
+            summary_block = "Earlier log:\n" + "\n".join(self.past_summaries[:archived_count])
+            contents.append({"role": "user", "parts": [{"text": summary_block}]})
+            contents.append(
+                {
+                    "role": "model",
+                    "parts": [{"text": '{"reasoning":"noted","memory":"","action":"rest","say":""}'}],
+                }
+            )
+
+        contents.extend(self.history)
+        contents.append(
+            {
+                "role": "user",
+                "parts": [{"text": json.dumps(observation, separators=(",", ":"))}],
+            }
+        )
         body = {
-            "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
-            "contents": [*self.history, user_msg],
+            "systemInstruction": {"parts": [{"text": WORLD_REFERENCE}]},
+            "contents": contents,
             "generationConfig": gen_cfg,
         }
         return urllib.request.Request(
@@ -212,12 +300,13 @@ class GeminiPolicy:
         cancel_check: Any | None = None,
         interrupt_event: Any | None = None,
     ) -> PolicyDecision:
-        """Query the live Gemini model for the next action. Never fabricates fallback decisions."""
+        """Query the live Gemini model for the next action with pacing and backoff."""
+        self._pace_request(interrupt_event, cancel_check)
         t0 = time.perf_counter()
         raw_payload: dict[str, Any] | None = None
         last_err: Exception | None = None
         ssl_ctx = _build_ssl_context()
-        max_attempts = 4
+        max_attempts = 5
         include_thinking = True
         model_name = model_override or self.model
 
@@ -245,9 +334,23 @@ class GeminiPolicy:
                     continue
                 last_err = RuntimeError(f"Gemini API HTTP {exc.code} ({model_name}): {msg}")
                 if exc.code in (429, 500, 503) and attempt < max_attempts - 1:
-                    delay = min(6.0, 1.2 * (2**attempt))
+                    delay = min(16.0, 2.5 * (2**attempt))
                     if on_retry is not None:
-                        on_retry(attempt + 1, max_attempts, exc.code, delay)
+                        on_retry(attempt + 1, max_attempts, f"HTTP {exc.code}", delay)
+                    if interrupt_event is not None:
+                        if interrupt_event.wait(delay):
+                            if cancel_check is not None and cancel_check():
+                                raise RuntimeError("Request superseded by model switch.") from exc
+                    else:
+                        time.sleep(delay)
+                    continue
+                raise last_err from exc
+            except TimeoutError as exc:
+                last_err = RuntimeError(f"Gemini API read timeout ({model_name}, >{self.timeout_s:.0f}s)")
+                if attempt < max_attempts - 1:
+                    delay = min(10.0, 2.0 * (attempt + 1))
+                    if on_retry is not None:
+                        on_retry(attempt + 1, max_attempts, "TIMEOUT", delay)
                     if interrupt_event is not None:
                         if interrupt_event.wait(delay):
                             if cancel_check is not None and cancel_check():
@@ -278,10 +381,18 @@ class GeminiPolicy:
             parsed = json.loads(raw_text)
             action = str(parsed["action"])
             reasoning = str(parsed.get("reasoning", "")).strip()
+            say = str(parsed.get("say", "")).strip()
+            memory = str(parsed.get("memory", "")).strip()
+            target = str(parsed.get("target", "")).strip()
+            item = str(parsed.get("item", "")).strip()
             return PolicyDecision(
                 model=model_name,
                 action=action,
                 reasoning=reasoning,
+                say=say,
+                memory=memory,
+                target=target,
+                item=item,
                 latency_ms=latency_ms,
                 prompt_tokens=prompt_tokens,
                 output_tokens=output_tokens,
@@ -293,6 +404,10 @@ class GeminiPolicy:
                 model=model_name,
                 action="invalid_json_response",
                 reasoning="",
+                say="",
+                memory="",
+                target="",
+                item="",
                 latency_ms=latency_ms,
                 prompt_tokens=prompt_tokens,
                 output_tokens=output_tokens,

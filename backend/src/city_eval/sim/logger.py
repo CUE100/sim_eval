@@ -1,4 +1,4 @@
-"""Structured JSONL trajectory logger and loader for reproducible continuous-time behavioral evals."""
+"""Structured JSONL trajectory logger and loader for multi-agent continuous-time behavioral evals."""
 
 from __future__ import annotations
 
@@ -20,13 +20,14 @@ class TrajectoryLogger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fp = self.path.open("w", encoding="utf-8")
 
-    def write_header(self, world: WorldState, agent: AgentState, model: str) -> None:
+    def write_header(self, world: WorldState, agents: AgentState | list[AgentState], model: str) -> None:
+        agent_list = [agents] if isinstance(agents, AgentState) else list(agents)
         record = {
             "type": "run_header",
             "created_at_utc": datetime.now(timezone.utc).isoformat(),
             "model": model,
             "world": world.to_dict(),
-            "agent_init": agent.to_dict(),
+            "agents_init": [a.to_dict() for a in agent_list],
         }
         self._write(record)
 
@@ -39,6 +40,7 @@ class TrajectoryLogger:
         record = {
             "type": "event",
             "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+            "agent_id": step_result.agent_id,
             "world_time_s": round(step_result.world_time_s, 1),
             "clock": step_result.clock,
             "observation": observation,

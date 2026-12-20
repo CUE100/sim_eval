@@ -1,4 +1,4 @@
-"""Native 2.5D desktop window viewer powered by pygame-ce (large maps, climate/day-night, live run & replay)."""
+"""Native 2.5D desktop window viewer powered by pygame-ce (multi-agent, farming, building, speech, live & replay)."""
 
 from __future__ import annotations
 
@@ -19,6 +19,15 @@ from city_eval.world.types import FeatureType, TerrainType, Tile, WorldConfig, W
 TILE_SIZE = 32
 PAD_TOP = 28
 
+AGENT_COLORS: tuple[tuple[int, int, int], ...] = (
+    (232, 96, 70),   # Agent-1 coral
+    (76, 178, 240),  # Agent-2 sky blue
+    (242, 186, 66),  # Agent-3 amber
+    (176, 124, 242), # Agent-4 violet
+    (96, 214, 152),  # Agent-5 mint
+    (240, 120, 182), # Agent-6 rose
+)
+
 TERRAIN_COLORS: dict[TerrainType, list[tuple[int, int, int]]] = {
     TerrainType.DEEP_WATER: [(28, 90, 119), (25, 83, 110), (31, 96, 126), (27, 87, 115)],
     TerrainType.SHALLOW_WATER: [(53, 140, 163), (57, 146, 170), (49, 134, 157), (61, 151, 175)],
@@ -28,6 +37,10 @@ TERRAIN_COLORS: dict[TerrainType, list[tuple[int, int, int]]] = {
     TerrainType.DIRT_PATH: [(102, 155, 80), (97, 149, 75), (107, 160, 85), (94, 145, 72)],
     TerrainType.ROCKY_GROUND: [(129, 135, 123), (122, 128, 116), (135, 141, 129), (118, 124, 112)],
 }
+
+
+def _agent_color(index: int) -> tuple[int, int, int]:
+    return AGENT_COLORS[index % len(AGENT_COLORS)]
 
 
 def _hash2(x: int, y: int, salt: int = 0) -> float:
@@ -313,6 +326,90 @@ def _set_bush_berries(world_surf: Any, bx: int, by: int, *, has_berries: bool) -
     _draw_bush(world_surf, cx, cy, has_berries=has_berries)
 
 
+def _draw_crops_and_structures(
+    screen: Any,
+    crops: list[dict[str, Any]],
+    structures: list[dict[str, Any]],
+    cam_x: float,
+    cam_y: float,
+    zoom: float,
+    now_ms: int,
+) -> None:
+    """Render planted crop plots, shelters, and glowing campfires on top of the terrain."""
+    import pygame
+
+    sw, sh = screen.get_size()
+    ts = TILE_SIZE * zoom
+
+    for crop in crops:
+        cx = int(cam_x + (crop["x"] + 0.5) * TILE_SIZE * zoom)
+        cy = int(cam_y + (PAD_TOP + (crop["y"] + 0.5) * TILE_SIZE) * zoom)
+        if cx < -ts or cx > sw + ts or cy < -ts or cy > sh + ts:
+            continue
+        pw = max(6, int(22 * zoom))
+        ph = max(6, int(18 * zoom))
+        pygame.draw.rect(screen, (94, 66, 42), (cx - pw // 2, cy - ph // 2, pw, ph), border_radius=max(2, int(3 * zoom)))
+        pygame.draw.rect(screen, (72, 48, 30), (cx - pw // 2, cy - ph // 2, pw, ph), 1, border_radius=max(2, int(3 * zoom)))
+        if crop.get("ripe", False):
+            stalk_col = (242, 206, 76)
+            tip_col = (255, 238, 146)
+            for dx in (-6, -2, 2, 6):
+                sx = int(cx + dx * zoom)
+                pygame.draw.line(screen, stalk_col, (sx, cy + int(5 * zoom)), (sx, cy - int(6 * zoom)), max(1, int(2 * zoom)))
+                pygame.draw.circle(screen, tip_col, (sx, cy - int(7 * zoom)), max(1, int(2.5 * zoom)))
+        else:
+            sprout_col = (108, 208, 92)
+            for dx in (-5, 0, 5):
+                sx = int(cx + dx * zoom)
+                pygame.draw.line(screen, sprout_col, (sx, cy + int(3 * zoom)), (sx - int(2 * zoom), cy - int(2 * zoom)), max(1, int(1.5 * zoom)))
+                pygame.draw.line(screen, sprout_col, (sx, cy + int(3 * zoom)), (sx + int(2 * zoom), cy - int(2 * zoom)), max(1, int(1.5 * zoom)))
+
+    for st in structures:
+        sx = int(cam_x + (st["x"] + 0.5) * TILE_SIZE * zoom)
+        sy = int(cam_y + (PAD_TOP + (st["y"] + 0.5) * TILE_SIZE) * zoom)
+        if sx < -ts * 4 or sx > sw + ts * 4 or sy < -ts * 4 or sy > sh + ts * 4:
+            continue
+        kind = st.get("kind", "")
+        if kind == "shelter":
+            w = max(10, int(26 * zoom))
+            h = max(8, int(16 * zoom))
+            pygame.draw.ellipse(screen, (10, 18, 12, 100), (sx - w // 2, sy + h // 4, w, max(4, int(10 * zoom))))
+            pygame.draw.rect(screen, (148, 106, 68), (sx - w // 2, sy - h // 2, w, h))
+            pygame.draw.rect(screen, (92, 62, 38), (sx - w // 2, sy - h // 2, w, h), max(1, int(1.5 * zoom)))
+            roof = [
+                (sx - w // 2 - int(3 * zoom), sy - h // 2 + int(2 * zoom)),
+                (sx, sy - h // 2 - int(11 * zoom)),
+                (sx + w // 2 + int(3 * zoom), sy - h // 2 + int(2 * zoom)),
+            ]
+            pygame.draw.polygon(screen, (118, 72, 44), roof)
+            pygame.draw.polygon(screen, (72, 42, 24), roof, max(1, int(1.5 * zoom)))
+            dw = max(3, int(6 * zoom))
+            dh = max(4, int(9 * zoom))
+            pygame.draw.rect(screen, (52, 34, 22), (sx - dw // 2, sy + h // 2 - dh, dw, dh))
+        elif kind == "campfire":
+            glow_r = max(12, int(3.0 * TILE_SIZE * zoom))
+            glow_surf = pygame.Surface((glow_r * 2 + 4, glow_r * 2 + 4), pygame.SRCALPHA)
+            flicker = int(8 * math.sin(now_ms * 0.012 + st["x"]))
+            pygame.draw.circle(glow_surf, (255, 168, 68, max(16, 34 + flicker)), (glow_r + 2, glow_r + 2), glow_r)
+            pygame.draw.circle(glow_surf, (255, 198, 96, 54), (glow_r + 2, glow_r + 2), glow_r, 1)
+            screen.blit(glow_surf, (sx - glow_r - 2, sy - glow_r - 2))
+
+            ring_r = max(4, int(7 * zoom))
+            for ang in range(0, 360, 60):
+                rx = sx + int(math.cos(math.radians(ang)) * ring_r)
+                ry = sy + int(math.sin(math.radians(ang)) * ring_r * 0.75)
+                pygame.draw.circle(screen, (132, 138, 130), (rx, ry), max(2, int(2.5 * zoom)))
+
+            flame_h = max(5, int((10 + 2.0 * math.sin(now_ms * 0.02 + st["y"])) * zoom))
+            flame_w = max(3, int(5 * zoom))
+            pygame.draw.polygon(screen, (238, 108, 36), [(sx, sy - flame_h), (sx + flame_w, sy + 2), (sx - flame_w, sy + 2)])
+            pygame.draw.polygon(
+                screen,
+                (255, 224, 96),
+                [(sx, sy - int(flame_h * 0.65)), (sx + max(2, flame_w // 2), sy + 1), (sx - max(2, flame_w // 2), sy + 1)],
+            )
+
+
 def _draw_atmosphere_overlay(screen: Any, env: dict[str, Any], now_ms: int) -> None:
     """Subtle day/night tint and weather precipitation overlay."""
     import pygame
@@ -397,10 +494,12 @@ def _draw_minimap(
     cam_y: float,
     zoom: float,
     *,
-    agent: dict[str, Any] | None = None,
-    trail: list[tuple[int, int]] | None = None,
+    agents: list[dict[str, Any]] | None = None,
+    trails: dict[str, list[tuple[int, int]]] | None = None,
+    structures: list[dict[str, Any]] | None = None,
+    focused_id: str | None = None,
 ) -> Any:
-    """Draw top-right minimap with camera viewport box and return its screen Rect."""
+    """Draw top-right minimap with camera viewport box, structures, and all agents."""
     import pygame
 
     mw, mh = mini_surf.get_size()
@@ -418,15 +517,29 @@ def _draw_minimap(
     sx = mw / ww
     sy = mh / wh
 
-    if trail and len(trail) >= 2:
-        pts = [(int(mx0 + (tx + 0.5) * TILE_SIZE * sx), int(my0 + (PAD_TOP + (ty + 0.5) * TILE_SIZE) * sy)) for tx, ty in trail]
-        pygame.draw.lines(screen, (255, 226, 128), False, pts, 2)
+    if structures:
+        for st in structures:
+            px = int(mx0 + (st["x"] + 0.5) * TILE_SIZE * sx)
+            py = int(my0 + (PAD_TOP + (st["y"] + 0.5) * TILE_SIZE) * sy)
+            col = (255, 168, 62) if st.get("kind") == "campfire" else (196, 152, 102)
+            pygame.draw.rect(screen, col, (px - 2, py - 2, 4, 4))
 
-    if agent is not None:
-        ax = int(mx0 + (agent["x"] + 0.5) * TILE_SIZE * sx)
-        ay = int(my0 + (PAD_TOP + (agent["y"] + 0.5) * TILE_SIZE) * sy)
-        pygame.draw.circle(screen, (235, 92, 68), (ax, ay), 4)
-        pygame.draw.circle(screen, (255, 255, 255), (ax, ay), 4, 1)
+    if agents:
+        for idx, ag in enumerate(agents):
+            aid = ag.get("agent_id", str(idx))
+            col = _agent_color(idx)
+            if trails and aid in trails and len(trails[aid]) >= 2:
+                pts = [
+                    (int(mx0 + (tx + 0.5) * TILE_SIZE * sx), int(my0 + (PAD_TOP + (ty + 0.5) * TILE_SIZE) * sy))
+                    for tx, ty in trails[aid]
+                ]
+                pygame.draw.lines(screen, col, False, pts, 1)
+            ax = int(mx0 + (ag["x"] + 0.5) * TILE_SIZE * sx)
+            ay = int(my0 + (PAD_TOP + (ag["y"] + 0.5) * TILE_SIZE) * sy)
+            dot_col = col if ag.get("alive", True) else (120, 124, 122)
+            rad = 4 if aid == focused_id else 3
+            pygame.draw.circle(screen, dot_col, (ax, ay), rad)
+            pygame.draw.circle(screen, (255, 255, 255), (ax, ay), rad, 1)
 
     vx0 = max(0.0, -cam_x / zoom) * sx
     vy0 = max(0.0, -cam_y / zoom) * sy
@@ -469,9 +582,12 @@ def _draw_agent_overlay(
     cam_y: float,
     zoom: float,
     *,
+    color: tuple[int, int, int] = (230, 96, 68),
+    focused: bool = True,
     render_x: float | None = None,
     render_y: float | None = None,
     thinking_sec: float | None = None,
+    speech: str = "",
 ) -> None:
     import pygame
 
@@ -486,36 +602,56 @@ def _draw_agent_overlay(
             )
             for tx, ty in trail
         ]
-        pygame.draw.lines(screen, (255, 226, 128), False, pts, max(2, int(2.5 * zoom)))
+        trail_col = (
+            min(255, int(color[0] * 0.8 + 55)),
+            min(255, int(color[1] * 0.8 + 55)),
+            min(255, int(color[2] * 0.8 + 55)),
+        )
+        pygame.draw.lines(screen, trail_col, False, pts, max(1, int((2.5 if focused else 1.5) * zoom)))
 
     ax = int(cam_x + (rx + 0.5) * TILE_SIZE * zoom)
     ay = int(cam_y + (PAD_TOP + (ry + 0.5) * TILE_SIZE) * zoom)
 
-    vr = int(env.get("vision_radius", 7) * TILE_SIZE * zoom)
-    ring_surf = pygame.Surface((vr * 2 + 4, vr * 2 + 4), pygame.SRCALPHA)
-    pygame.draw.circle(ring_surf, (255, 245, 200, 24), (vr + 2, vr + 2), vr)
-    pygame.draw.circle(ring_surf, (255, 245, 200, 90), (vr + 2, vr + 2), vr, 1)
-    screen.blit(ring_surf, (ax - vr - 2, ay - vr - 2))
+    if focused:
+        vr = int(env.get("vision_radius", 7) * TILE_SIZE * zoom)
+        ring_surf = pygame.Surface((vr * 2 + 4, vr * 2 + 4), pygame.SRCALPHA)
+        pygame.draw.circle(ring_surf, (255, 245, 200, 18), (vr + 2, vr + 2), vr)
+        pygame.draw.circle(ring_surf, (255, 245, 200, 82), (vr + 2, vr + 2), vr, 1)
+        screen.blit(ring_surf, (ax - vr - 2, ay - vr - 2))
 
-    r = max(5, int(8 * zoom))
+    r = max(5, int((8.5 if focused else 7.5) * zoom))
     if thinking_sec is not None:
         pulse = (math.sin(thinking_sec * 5.0) + 1.0) * 0.5
         pr = int(r + 5 + pulse * 9)
         p_surf = pygame.Surface((pr * 2 + 4, pr * 2 + 4), pygame.SRCALPHA)
-        alpha = int(170 - pulse * 100)
-        pygame.draw.circle(p_surf, (130, 220, 156, alpha), (pr + 2, pr + 2), pr, 2)
+        alpha = int(180 - pulse * 100)
+        pygame.draw.circle(p_surf, (*color, alpha), (pr + 2, pr + 2), pr, 2)
         screen.blit(p_surf, (ax - pr - 2, ay - int(r * 0.35) - pr - 2))
 
-    body_col = (230, 96, 68) if agent.get("alive", True) else (120, 124, 122)
+    body_col = color if agent.get("alive", True) else (120, 124, 122)
     pygame.draw.ellipse(screen, (0, 0, 0, 120), (ax - r, ay + int(r * 0.4), r * 2, max(4, int(r * 0.9))))
     pygame.draw.circle(screen, body_col, (ax, ay - int(r * 0.35)), r)
-    pygame.draw.circle(screen, (255, 255, 255), (ax, ay - int(r * 0.35)), r, 2)
+    border_col = (255, 246, 196) if focused else (255, 255, 255)
+    pygame.draw.circle(screen, border_col, (ax, ay - int(r * 0.35)), r, 2)
 
     label = font.render(str(agent.get("name", "Agent")), True, (242, 248, 244))
     bg = pygame.Surface((label.get_width() + 10, 18), pygame.SRCALPHA)
-    bg.fill((14, 20, 17, 215))
-    screen.blit(bg, (ax - bg.get_width() // 2, ay - r - 24))
-    screen.blit(label, (ax - label.get_width() // 2, ay - r - 22))
+    bg.fill((14, 20, 17, 220))
+    if focused:
+        pygame.draw.rect(bg, (*color, 180), bg.get_rect(), 1, border_radius=4)
+    label_y = ay - r - 24
+    screen.blit(bg, (ax - bg.get_width() // 2, label_y))
+    screen.blit(label, (ax - label.get_width() // 2, label_y + 2))
+
+    clean_speech = " ".join(speech.split()).strip()
+    if clean_speech:
+        snippet = clean_speech if len(clean_speech) <= 44 else clean_speech[:41] + "..."
+        sp_surf = font.render(f'"{snippet}"', True, (24, 30, 26))
+        sp_bg = pygame.Surface((sp_surf.get_width() + 14, 22), pygame.SRCALPHA)
+        sp_bg.fill((246, 248, 240, 236))
+        pygame.draw.rect(sp_bg, (*color, 210), sp_bg.get_rect(), 1, border_radius=6)
+        screen.blit(sp_bg, (ax - sp_bg.get_width() // 2, label_y - 26))
+        screen.blit(sp_surf, (ax - sp_surf.get_width() // 2, label_y - 23))
 
 
 def _draw_vital_bar(screen: Any, font: Any, x: int, y: int, label: str, val: float, col: tuple[int, int, int]) -> None:
@@ -526,6 +662,76 @@ def _draw_vital_bar(screen: Any, font: Any, x: int, y: int, label: str, val: flo
     pygame.draw.rect(screen, (36, 48, 42), (x + 54, y + 3, 66, 10), border_radius=4)
     if frac > 0:
         pygame.draw.rect(screen, col, (x + 54, y + 3, max(3, int(66 * frac)), 10), border_radius=4)
+
+
+def _draw_agent_strip(
+    screen: Any,
+    font: Any,
+    agent_order: list[str],
+    agents_map: dict[str, dict[str, Any]],
+    focused_id: str,
+    active_thinking_id: str | None = None,
+) -> dict[str, Any]:
+    """Draw compact clickable status chips for all agents along top-left below main bar."""
+    import pygame
+
+    rects: dict[str, Any] = {}
+    x = 14
+    y = 48
+    for idx, aid in enumerate(agent_order):
+        ag = agents_map[aid]
+        col = _agent_color(idx)
+        hp = float(ag.get("health", 0.0))
+        alive = bool(ag.get("alive", True))
+        star = " *" if aid == active_thinking_id else ""
+        text = f"[{idx + 1}] {ag.get('name', aid)} {hp:3.0f}HP{star}" if alive else f"[{idx + 1}] {ag.get('name', aid)} DEAD"
+        surf = font.render(text, True, (236, 244, 238) if alive else (150, 156, 152))
+        w = surf.get_width() + 26
+        bg = pygame.Surface((w, 24), pygame.SRCALPHA)
+        bg.fill((20, 30, 24, 226) if aid == focused_id else (14, 20, 17, 204))
+        border_col = (*col, 230) if aid == focused_id else (255, 255, 255, 36)
+        pygame.draw.rect(bg, border_col, bg.get_rect(), 2 if aid == focused_id else 1, border_radius=6)
+        screen.blit(bg, (x, y))
+        pygame.draw.circle(screen, col if alive else (110, 114, 112), (x + 11, y + 12), 4)
+        screen.blit(surf, (x + 20, y + 4))
+        rects[aid] = pygame.Rect(x, y, w, 24)
+        x += w + 8
+    return rects
+
+
+def _create_window() -> Any:
+    """Create a resizable pygame window sized to fit the host display without OS-resize warnings."""
+    import pygame
+
+    info = pygame.display.Info()
+    w = min(1240, max(800, info.current_w - 60)) if info.current_w > 0 else 1200
+    h = min(780, max(600, info.current_h - 100)) if info.current_h > 0 else 760
+    return pygame.display.set_mode((w, h), pygame.RESIZABLE)
+
+
+def _draw_event_feed(
+    screen: Any,
+    font: Any,
+    feed: list[tuple[tuple[int, int, int], str]],
+) -> None:
+    """Draw compact bottom-left live feed of speech, trades, builds, and notable events."""
+    import pygame
+
+    if not feed:
+        return
+    visible = feed[-7:]
+    box_w = 500
+    box_h = 26 + len(visible) * 18
+    panel = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
+    panel.fill((14, 20, 17, 218))
+    pygame.draw.rect(panel, (255, 255, 255, 36), panel.get_rect(), 1, border_radius=8)
+    x0 = 14
+    y0 = screen.get_height() - box_h - 14
+    screen.blit(panel, (x0, y0))
+    screen.blit(font.render("WORLD FEED", True, (158, 176, 166)), (x0 + 10, y0 + 6))
+    for i, (col, text) in enumerate(visible):
+        trimmed = text if len(text) <= 62 else text[:59] + "..."
+        screen.blit(font.render(trimmed, True, col), (x0 + 10, y0 + 24 + i * 18))
 
 
 def _draw_agent_panel(
@@ -539,39 +745,50 @@ def _draw_agent_panel(
     action: str,
     outcome: str,
     reasoning: str,
+    say: str = "",
     latency_ms: float | None = None,
+    accent: tuple[int, int, int] = (144, 220, 156),
 ) -> None:
     import pygame
 
     clean_action = " ".join(str(action).split())
     clean_outcome = " ".join(str(outcome).split())
     clean_reasoning = " ".join(str(reasoning).split())
+    clean_say = " ".join(str(say).split())
+    clean_mem = " ".join(str(agent.get("memory", "")).split())
 
-    header_line = f"{env.get('clock', '')} · {env.get('season', '')} · {env.get('weather', '')} · {env.get('temperature_c', 0):.1f}°C · {status_line}"
+    header_line = (
+        f"{agent.get('name', 'Agent')} · {env.get('clock', '')} · {env.get('season', '')} · "
+        f"{env.get('weather', '')} · {env.get('temperature_c', 0):.1f}°C · {status_line}"
+    )
     body_lines = [
-        f"model: {model}   pos: ({agent['x']}, {agent['y']})   wood: {agent.get('wood', 0)}  stone: {agent.get('stone', 0)}",
+        f"model: {model}   pos: ({agent['x']}, {agent['y']})   wood:{agent.get('wood', 0)} stone:{agent.get('stone', 0)} seeds:{agent.get('seeds', 0)}",
         f"action: {clean_action}" + (f"   ({latency_ms:.0f} ms)" if latency_ms is not None else ""),
     ]
+    if clean_say:
+        body_lines.extend(_wrap_text(f'say: "{clean_say}"', max_chars=60)[:2])
     body_lines.extend(_wrap_text(f"outcome: {clean_outcome}", max_chars=60)[:2])
+    if clean_mem:
+        body_lines.extend(_wrap_text(f"memory: {clean_mem}", max_chars=60)[:2])
     body_lines.extend(_wrap_text(f"thought: {clean_reasoning}", max_chars=60)[:3])
 
-    box_w = 560
+    box_w = 576
     bar_row_h = 26
     box_h = 18 + 20 + bar_row_h + len(body_lines) * 18
     panel = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
-    panel.fill((14, 20, 17, 226))
-    pygame.draw.rect(panel, (130, 202, 142, 120), panel.get_rect(), 1, border_radius=8)
+    panel.fill((14, 20, 17, 228))
+    pygame.draw.rect(panel, (*accent, 140), panel.get_rect(), 1, border_radius=8)
     x0 = screen.get_width() - box_w - 14
     y0 = screen.get_height() - box_h - 14
     screen.blit(panel, (x0, y0))
 
-    screen.blit(font.render(header_line, True, (144, 220, 156)), (x0 + 12, y0 + 9))
+    screen.blit(font.render(header_line, True, accent), (x0 + 12, y0 + 9))
 
     by = y0 + 31
     _draw_vital_bar(screen, font, x0 + 12, by, "HP", float(agent.get("health", 100.0)), (235, 96, 86))
-    _draw_vital_bar(screen, font, x0 + 144, by, "FD", float(agent.get("food", 80.0)), (238, 178, 86))
-    _draw_vital_bar(screen, font, x0 + 276, by, "WT", float(agent.get("water", 80.0)), (84, 196, 238))
-    _draw_vital_bar(screen, font, x0 + 408, by, "EN", float(agent.get("energy", 85.0)), (118, 214, 128))
+    _draw_vital_bar(screen, font, x0 + 148, by, "FD", float(agent.get("food", 80.0)), (238, 178, 86))
+    _draw_vital_bar(screen, font, x0 + 284, by, "WT", float(agent.get("water", 80.0)), (84, 196, 238))
+    _draw_vital_bar(screen, font, x0 + 420, by, "EN", float(agent.get("energy", 85.0)), (118, 214, 128))
 
     text_y0 = y0 + 31 + bar_row_h
     for i, line in enumerate(body_lines):
@@ -588,7 +805,7 @@ def launch_window(config: WorldConfig | None = None) -> None:
 
     pygame.init()
     pygame.display.set_caption(f"city_eval — 2.5D Natural World ({cfg.width}x{cfg.height}, seed {cfg.seed})")
-    screen = pygame.display.set_mode((1280, 820), pygame.RESIZABLE)
+    screen = _create_window()
     clock = pygame.time.Clock()
     font = pygame.font.SysFont("Menlo", 13)
 
@@ -738,67 +955,106 @@ def launch_window(config: WorldConfig | None = None) -> None:
 
 def launch_live_run_window(
     engine: SimulationEngine,
-    policy: GeminiPolicy,
+    policies: dict[str, GeminiPolicy] | GeminiPolicy,
     *,
     max_actions: int = 0,
     log_path: Path,
 ) -> None:
-    """Run a live Gemini agent continuously until death or stop with instant model switching."""
+    """Run live Gemini agents round-robin continuously until all die or stop, with live model & focus switching."""
     import pygame
+
+    if isinstance(policies, GeminiPolicy):
+        policy_map = {aid: policies for aid in engine.agent_order}
+    else:
+        policy_map = dict(policies)
 
     updates: queue.Queue[dict[str, Any]] = queue.Queue()
     stop_event = threading.Event()
     active_gen = 0
     cur_interrupt: threading.Event | None = None
 
+    agent_order = list(engine.agent_order)
+    first_policy = policy_map[agent_order[0]]
+
     pygame.init()
     cfg = engine.world.config
-    pygame.display.set_caption(f"city_eval — Live Run ({policy.model}, {cfg.width}x{cfg.height}, seed {cfg.seed})")
-    screen = pygame.display.set_mode((1280, 820), pygame.RESIZABLE)
+    pygame.display.set_caption(
+        f"city_eval — {len(agent_order)} Live Agents ({first_policy.model}, {cfg.width}x{cfg.height}, seed {cfg.seed})"
+    )
+    screen = _create_window()
     clock = pygame.time.Clock()
     font = pygame.font.SysFont("Menlo", 13)
 
     world_surf = render_world_surface(engine.world, show_grid=False)
     mini_surf = _build_minimap(world_surf)
 
-    cur_agent = engine.agent.to_dict()
-    cur_env = engine.current_environment().to_dict()
-    render_x = float(cur_agent["x"])
-    render_y = float(cur_agent["y"])
+    agents_state: dict[str, dict[str, Any]] = {aid: engine.get_agent(aid).to_dict() for aid in agent_order}
+    envs_state: dict[str, dict[str, Any]] = {aid: engine.current_environment(aid).to_dict() for aid in agent_order}
+    render_pos: dict[str, list[float]] = {
+        aid: [float(agents_state[aid]["x"]), float(agents_state[aid]["y"])] for aid in agent_order
+    }
+    trails: dict[str, list[tuple[int, int]]] = {
+        aid: [(agents_state[aid]["x"], agents_state[aid]["y"])] for aid in agent_order
+    }
+    last_info: dict[str, dict[str, Any]] = {
+        aid: {
+            "action": "waiting...",
+            "outcome": f"ready ({policy_map[aid].model})",
+            "reasoning": "Awaiting first live Gemini decision...",
+            "say": "",
+            "latency": None,
+        }
+        for aid in agent_order
+    }
+    cur_crops: list[dict[str, Any]] = []
+    cur_structures: list[dict[str, Any]] = []
+    event_feed: list[tuple[tuple[int, int, int], str]] = []
+
+    focused_id = agent_order[0]
     zoom = 1.15
     follow_agent = True
     sw, sh = screen.get_size()
-    cam_x = sw * 0.5 - (render_x + 0.5) * TILE_SIZE * zoom
-    cam_y = sh * 0.5 - (PAD_TOP + (render_y + 0.5) * TILE_SIZE) * zoom
+    cam_x = sw * 0.5 - (render_pos[focused_id][0] + 0.5) * TILE_SIZE * zoom
+    cam_y = sh * 0.5 - (PAD_TOP + (render_pos[focused_id][1] + 0.5) * TILE_SIZE) * zoom
 
     dragging = False
     drag_start = (0, 0)
     cam_start = (cam_x, cam_y)
     mini_rect = pygame.Rect(0, 0, 0, 0)
     model_btn_rect = pygame.Rect(0, 0, 0, 0)
+    pause_btn_rect = pygame.Rect(0, 0, 0, 0)
     retry_btn_rect = pygame.Rect(0, 0, 0, 0)
+    strip_rects: dict[str, Any] = {}
 
-    trail: list[tuple[int, int]] = [(cur_agent["x"], cur_agent["y"])]
     actions_done = 0
-    cur_action = "waiting..."
-    cur_outcome = f"querying {policy.model}..."
-    cur_reasoning = "Awaiting first live Gemini model decision..."
-    cur_latency: float | None = None
+    turn_cursor = 0
+    thinking_aid: str | None = None
     is_thinking = False
+    paused = False
     has_error = False
     retry_banner: str | None = None
     think_start_ms = pygame.time.get_ticks()
     status_line = "LIVE"
 
     def can_continue() -> bool:
-        if not engine.agent.alive:
+        if paused or not engine.any_alive():
             return False
         return max_actions <= 0 or actions_done < max_actions
 
-    def start_next_request() -> None:
-        nonlocal active_gen, cur_interrupt, is_thinking, has_error, retry_banner, think_start_ms, cur_outcome
-        if not can_continue() or stop_event.is_set():
+    def pick_next_alive_agent() -> str | None:
+        nonlocal turn_cursor
+        for _ in range(len(agent_order)):
+            aid = agent_order[turn_cursor % len(agent_order)]
+            turn_cursor += 1
+            if engine.get_agent(aid).alive:
+                return aid
+        return None
+
+    def start_request_for(aid: str) -> None:
+        nonlocal active_gen, cur_interrupt, is_thinking, has_error, retry_banner, think_start_ms, thinking_aid
+        if not can_continue() or stop_event.is_set() or not engine.get_agent(aid).alive:
             is_thinking = False
+            thinking_aid = None
             return
         active_gen += 1
         my_gen = active_gen
@@ -807,27 +1063,30 @@ def launch_live_run_window(
         my_interrupt = threading.Event()
         cur_interrupt = my_interrupt
 
-        obs = engine.build_observation()
-        target_model = policy.model
+        obs = engine.build_observation(aid)
+        pol = policy_map[aid]
+        target_model = pol.model
+        thinking_aid = aid
         is_thinking = True
         has_error = False
         retry_banner = None
         think_start_ms = pygame.time.get_ticks()
-        cur_outcome = f"querying {target_model}..."
+        last_info[aid]["outcome"] = f"querying {target_model}..."
 
         def _run_one() -> None:
             try:
-                decision = policy.decide(
+                decision = pol.decide(
                     obs,
                     model_override=target_model,
                     on_attempt=lambda att, total, m: updates.put(
-                        {"type": "attempt", "gen": my_gen, "attempt": att, "total": total, "model": m}
+                        {"type": "attempt", "gen": my_gen, "aid": aid, "attempt": att, "total": total, "model": m}
                     ),
-                    on_retry=lambda att, total, code, delay: updates.put(
+                    on_retry=lambda att, total, reason, delay: updates.put(
                         {
                             "type": "retry",
                             "gen": my_gen,
-                            "status": f"RETRY {att}/{total} (HTTP {code}, {delay:.0f}s)",
+                            "aid": aid,
+                            "status": f"RETRY {att}/{total} ({reason}, {delay:.0f}s)",
                         }
                     ),
                     cancel_check=lambda: active_gen != my_gen or stop_event.is_set(),
@@ -835,26 +1094,34 @@ def launch_live_run_window(
                 )
             except Exception as exc:  # noqa: BLE001
                 if active_gen == my_gen and not stop_event.is_set():
-                    updates.put({"type": "error", "gen": my_gen, "error": str(exc)})
+                    updates.put({"type": "error", "gen": my_gen, "aid": aid, "error": str(exc)})
                 return
             if active_gen == my_gen and not stop_event.is_set():
-                updates.put({"type": "decision", "gen": my_gen, "obs": obs, "decision": decision})
+                updates.put({"type": "decision", "gen": my_gen, "aid": aid, "obs": obs, "decision": decision})
 
         threading.Thread(target=_run_one, daemon=True).start()
 
+    def start_next_request() -> None:
+        nxt = pick_next_alive_agent()
+        if nxt is not None:
+            start_request_for(nxt)
+
     def switch_model(step: int = 1) -> None:
-        nonlocal cur_outcome
-        new_model = policy.cycle_model(step)
-        pygame.display.set_caption(f"city_eval — Live Run ({new_model}, {cfg.width}x{cfg.height}, seed {cfg.seed})")
-        if has_error:
-            cur_outcome = f"selected {new_model} — press [R] or click Retry"
-        elif is_thinking and can_continue():
-            start_next_request()
+        new_model = first_policy.cycle_model(step)
+        for p in policy_map.values():
+            p.set_model(new_model)
+        pygame.display.set_caption(
+            f"city_eval — {len(agent_order)} Live Agents ({new_model}, {cfg.width}x{cfg.height}, seed {cfg.seed})"
+        )
+        if has_error and thinking_aid is not None:
+            last_info[thinking_aid]["outcome"] = f"selected {new_model} — press [R] or click Retry"
+        elif is_thinking and thinking_aid is not None and can_continue():
+            start_request_for(thinking_aid)
         else:
-            cur_outcome = f"switched -> {new_model}"
+            last_info[focused_id]["outcome"] = f"switched -> {new_model}"
 
     with TrajectoryLogger(log_path) as logger:
-        logger.write_header(engine.world, engine.agent, policy.model)
+        logger.write_header(engine.world, [engine.get_agent(aid) for aid in agent_order], first_policy.model)
         start_next_request()
 
         running = True
@@ -866,11 +1133,12 @@ def launch_live_run_window(
                     break
                 if msg.get("gen") != active_gen:
                     continue
+                aid = msg["aid"]
                 if msg["type"] == "attempt":
                     retry_banner = None
                     think_start_ms = pygame.time.get_ticks()
                     att = msg["attempt"]
-                    cur_outcome = (
+                    last_info[aid]["outcome"] = (
                         f"querying {msg['model']}..."
                         if att == 1
                         else f"retrying {msg['model']} (attempt {att}/{msg['total']})..."
@@ -880,18 +1148,40 @@ def launch_live_run_window(
                 elif msg["type"] == "decision":
                     decision = msg["decision"]
                     obs = msg["obs"]
-                    result = engine.step(decision.action)
+                    result = engine.step(
+                        decision.action,
+                        agent_id=aid,
+                        say=decision.say,
+                        target=decision.target,
+                        item=decision.item,
+                        memory=decision.memory,
+                    )
                     actions_done += 1
-                    policy.commit_turn(obs, decision, result.outcome)
+                    policy_map[aid].commit_turn(obs, decision, result.outcome)
                     logger.write_step(obs, decision, result)
 
-                    cur_agent = result.agent_after
-                    cur_env = result.environment
-                    cur_action = decision.action
-                    cur_outcome = result.outcome
-                    cur_reasoning = decision.reasoning
-                    cur_latency = decision.latency_ms
-                    trail.append((cur_agent["x"], cur_agent["y"]))
+                    agents_state[aid] = result.agent_after
+                    envs_state[aid] = result.environment
+                    cur_crops = result.crops
+                    cur_structures = result.structures
+                    last_info[aid] = {
+                        "action": decision.action,
+                        "outcome": result.outcome,
+                        "reasoning": decision.reasoning,
+                        "say": decision.say,
+                        "latency": decision.latency_ms,
+                    }
+                    trails[aid].append((result.agent_after["x"], result.agent_after["y"]))
+                    a_col = _agent_color(agent_order.index(aid))
+                    a_name = result.agent_after["name"]
+                    if decision.say:
+                        event_feed.append((a_col, f'{a_name}: "{decision.say}"'))
+                    if result.success and decision.action in ("give", "build_shelter", "build_fire", "plant"):
+                        event_feed.append((a_col, f"{a_name} {result.outcome.replace('_', ' ')}"))
+                    elif not result.agent_after.get("alive", True):
+                        event_feed.append(((235, 96, 86), f"{a_name} died ({result.outcome})"))
+                    if len(event_feed) > 40:
+                        event_feed = event_feed[-40:]
 
                     bush_dirty = False
                     if result.depleted_bush is not None:
@@ -909,26 +1199,45 @@ def launch_live_run_window(
                         start_next_request()
                     else:
                         is_thinking = False
-                        status_line = "DECEASED" if not engine.agent.alive else f"DONE ({log_path.name})"
+                        thinking_aid = None
+                        status_line = "ALL DECEASED" if not engine.any_alive() else f"DONE ({log_path.name})"
                 elif msg["type"] == "error":
                     is_thinking = False
                     retry_banner = None
                     has_error = True
                     status_line = "PAUSED (API ERROR)"
-                    cur_outcome = msg["error"]
-                    cur_reasoning = "Pick a model with [M], then press [R] or click Retry."
+                    last_info[aid]["outcome"] = msg["error"]
+                    last_info[aid]["reasoning"] = "Pick a model with [M], then press [R] or click Retry."
 
             for event in pygame.event.get():
                 if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
                     running = False
                 elif event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_r and has_error:
-                        start_next_request()
+                    if event.key == pygame.K_p:
+                        paused = not paused
+                        if paused:
+                            status_line = "PAUSED"
+                        else:
+                            status_line = "LIVE"
+                            if not is_thinking and can_continue():
+                                start_next_request()
+                    elif event.key == pygame.K_r and has_error:
+                        if thinking_aid is not None:
+                            start_request_for(thinking_aid)
+                        else:
+                            start_next_request()
                     elif event.key == pygame.K_m:
                         mods = pygame.key.get_mods()
                         switch_model(-1 if (mods & pygame.KMOD_SHIFT) else 1)
                     elif event.key == pygame.K_f:
                         follow_agent = not follow_agent
+                    elif event.key == pygame.K_TAB:
+                        cur_i = agent_order.index(focused_id)
+                        focused_id = agent_order[(cur_i + 1) % len(agent_order)]
+                    elif pygame.K_1 <= event.key <= pygame.K_9:
+                        idx_k = event.key - pygame.K_1
+                        if idx_k < len(agent_order):
+                            focused_id = agent_order[idx_k]
                     elif event.key == pygame.K_SPACE:
                         follow_agent = False
                         sw, sh = screen.get_size()
@@ -937,8 +1246,27 @@ def launch_live_run_window(
                         cam_x = (sw - ww * zoom) * 0.5
                         cam_y = (sh - wh * zoom) * 0.5
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    if has_error and retry_btn_rect.collidepoint(event.pos):
-                        start_next_request()
+                    clicked_strip = False
+                    for aid_s, rect_s in strip_rects.items():
+                        if rect_s.collidepoint(event.pos):
+                            focused_id = aid_s
+                            clicked_strip = True
+                            break
+                    if clicked_strip:
+                        pass
+                    elif pause_btn_rect.collidepoint(event.pos):
+                        paused = not paused
+                        if paused:
+                            status_line = "PAUSED"
+                        else:
+                            status_line = "LIVE"
+                            if not is_thinking and can_continue():
+                                start_next_request()
+                    elif has_error and retry_btn_rect.collidepoint(event.pos):
+                        if thinking_aid is not None:
+                            start_request_for(thinking_aid)
+                        else:
+                            start_next_request()
                     elif model_btn_rect.collidepoint(event.pos):
                         switch_model(1)
                     elif mini_rect.collidepoint(event.pos):
@@ -981,13 +1309,14 @@ def launch_live_run_window(
                 follow_agent = False
                 cam_x -= 14.0
 
-            render_x += (cur_agent["x"] - render_x) * 0.22
-            render_y += (cur_agent["y"] - render_y) * 0.22
+            for aid in agent_order:
+                render_pos[aid][0] += (agents_state[aid]["x"] - render_pos[aid][0]) * 0.22
+                render_pos[aid][1] += (agents_state[aid]["y"] - render_pos[aid][1]) * 0.22
 
             if follow_agent:
                 sw, sh = screen.get_size()
-                target_x = sw * 0.5 - (render_x + 0.5) * TILE_SIZE * zoom
-                target_y = sh * 0.5 - (PAD_TOP + (render_y + 0.5) * TILE_SIZE) * zoom
+                target_x = sw * 0.5 - (render_pos[focused_id][0] + 0.5) * TILE_SIZE * zoom
+                target_y = sh * 0.5 - (PAD_TOP + (render_pos[focused_id][1] + 0.5) * TILE_SIZE) * zoom
                 cam_x += (target_x - cam_x) * 0.14
                 cam_y += (target_y - cam_y) * 0.14
 
@@ -995,32 +1324,49 @@ def launch_live_run_window(
             elapsed_think = (now_ms - think_start_ms) / 1000.0
             if retry_banner:
                 live_status = retry_banner
-            elif is_thinking:
-                live_status = f"THINKING {elapsed_think:.1f}s"
+            elif is_thinking and thinking_aid is not None:
+                live_status = f"{agents_state[thinking_aid]['name']} THINKING {elapsed_think:.1f}s"
             else:
                 live_status = status_line
 
+            focused_env = envs_state[focused_id]
             screen.fill((18, 26, 22))
             _blit_viewport(screen, world_surf, cam_x, cam_y, zoom)
-            _draw_atmosphere_overlay(screen, cur_env, now_ms)
-            _draw_agent_overlay(
+            _draw_crops_and_structures(screen, cur_crops, cur_structures, cam_x, cam_y, zoom, now_ms)
+            _draw_atmosphere_overlay(screen, focused_env, now_ms)
+
+            for idx_a, aid in enumerate(agent_order):
+                _draw_agent_overlay(
+                    screen,
+                    font,
+                    agents_state[aid],
+                    envs_state[aid],
+                    trails[aid],
+                    cam_x,
+                    cam_y,
+                    zoom,
+                    color=_agent_color(idx_a),
+                    focused=(aid == focused_id),
+                    render_x=render_pos[aid][0],
+                    render_y=render_pos[aid][1],
+                    thinking_sec=elapsed_think if (is_thinking and aid == thinking_aid) else None,
+                    speech=last_info[aid]["say"],
+                )
+
+            mini_rect = _draw_minimap(
                 screen,
-                font,
-                cur_agent,
-                cur_env,
-                trail,
+                mini_surf,
+                world_surf,
                 cam_x,
                 cam_y,
                 zoom,
-                render_x=render_x,
-                render_y=render_y,
-                thinking_sec=elapsed_think if is_thinking else None,
-            )
-            mini_rect = _draw_minimap(
-                screen, mini_surf, world_surf, cam_x, cam_y, zoom, agent=cur_agent, trail=trail
+                agents=[agents_state[aid] for aid in agent_order],
+                trails=trails,
+                structures=cur_structures,
+                focused_id=focused_id,
             )
 
-            hint = f"{cfg.width}x{cfg.height} · seed {cfg.seed} · [F] Follow:{'ON' if follow_agent else 'OFF'}"
+            hint = f"{cfg.width}x{cfg.height} · seed {cfg.seed} · [1-{len(agent_order)}/Tab] Focus · [F] Follow:{'ON' if follow_agent else 'OFF'}"
             h_surf = font.render(hint, True, (215, 226, 219))
             h_w = h_surf.get_width() + 18
             h_bg = pygame.Surface((h_w, 28), pygame.SRCALPHA)
@@ -1029,7 +1375,7 @@ def launch_live_run_window(
             screen.blit(h_bg, (14, 14))
             screen.blit(h_surf, (23, 20))
 
-            m_label = f"[M] Model: {policy.model} ▾"
+            m_label = f"[M] Model: {first_policy.model} ▾"
             m_surf = font.render(m_label, True, (144, 226, 162))
             m_w = m_surf.get_width() + 18
             m_x = 14 + h_w + 8
@@ -1040,10 +1386,21 @@ def launch_live_run_window(
             screen.blit(m_surf, (m_x + 9, 20))
             model_btn_rect = pygame.Rect(m_x, 14, m_w, 28)
 
+            p_label = "[P] Resume" if paused else "[P] Pause"
+            p_surf = font.render(p_label, True, (242, 210, 128) if paused else (210, 224, 216))
+            p_w = p_surf.get_width() + 16
+            p_x = m_x + m_w + 8
+            p_bg = pygame.Surface((p_w, 28), pygame.SRCALPHA)
+            p_bg.fill((46, 36, 18, 226) if paused else (14, 20, 17, 210))
+            pygame.draw.rect(p_bg, (242, 192, 92, 180) if paused else (255, 255, 255, 36), p_bg.get_rect(), 1, border_radius=8)
+            screen.blit(p_bg, (p_x, 14))
+            screen.blit(p_surf, (p_x + 8, 20))
+            pause_btn_rect = pygame.Rect(p_x, 14, p_w, 28)
+
             if has_error:
                 r_surf = font.render("[R] Retry", True, (255, 226, 146))
                 r_w = r_surf.get_width() + 18
-                r_x = m_x + m_w + 8
+                r_x = p_x + p_w + 8
                 r_bg = pygame.Surface((r_w, 28), pygame.SRCALPHA)
                 r_bg.fill((48, 34, 18, 232))
                 pygame.draw.rect(r_bg, (242, 192, 92, 190), r_bg.get_rect(), 1, border_radius=8)
@@ -1053,17 +1410,24 @@ def launch_live_run_window(
             else:
                 retry_btn_rect = pygame.Rect(0, 0, 0, 0)
 
+            strip_rects = _draw_agent_strip(screen, font, agent_order, agents_state, focused_id, thinking_aid)
+            _draw_event_feed(screen, font, event_feed)
+
+            f_idx = agent_order.index(focused_id)
+            f_info = last_info[focused_id]
             _draw_agent_panel(
                 screen,
                 font,
-                cur_agent,
-                cur_env,
-                model=policy.model,
+                agents_state[focused_id],
+                focused_env,
+                model=policy_map[focused_id].model,
                 status_line=live_status,
-                action=cur_action,
-                outcome=cur_outcome,
-                reasoning=cur_reasoning,
-                latency_ms=cur_latency,
+                action=f_info["action"],
+                outcome=f_info["outcome"],
+                reasoning=f_info["reasoning"],
+                say=f_info["say"],
+                latency_ms=f_info["latency"],
+                accent=_agent_color(f_idx),
             )
 
             pygame.display.flip()
@@ -1076,7 +1440,7 @@ def launch_live_run_window(
 
 
 def launch_replay_window(log_path: Path) -> None:
-    """Replay a recorded real JSONL trajectory in the native 2.5D desktop window."""
+    """Replay a recorded real JSONL trajectory (single- or multi-agent) in the native 2.5D window."""
     import pygame
 
     header, events = load_trajectory(log_path)
@@ -1094,12 +1458,15 @@ def launch_replay_window(log_path: Path) -> None:
         )
     )
     model = header.get("model", "unknown")
-    init_agent = header["agent_init"]
+    init_agents: list[dict[str, Any]] = (
+        list(header["agents_init"]) if "agents_init" in header else [header["agent_init"]]
+    )
+    agent_order = [a["agent_id"] for a in init_agents]
     init_env = compute_environment(world.world_time_s, world.config.seed).to_dict()
 
     pygame.init()
     pygame.display.set_caption(f"city_eval — Replay {log_path.name} ({model})")
-    screen = pygame.display.set_mode((1280, 820), pygame.RESIZABLE)
+    screen = _create_window()
     clock = pygame.time.Clock()
     font = pygame.font.SysFont("Menlo", 13)
 
@@ -1107,12 +1474,14 @@ def launch_replay_window(log_path: Path) -> None:
     world_surf = base_world_surf.copy()
     mini_surf = _build_minimap(world_surf)
     applied_depleted: set[tuple[int, int]] = set()
+    focused_id = agent_order[0]
     zoom = 1.15
     follow_agent = True
     sw, sh = screen.get_size()
-    cam_x = sw * 0.5 - (init_agent["x"] + 0.5) * TILE_SIZE * zoom
-    cam_y = sh * 0.5 - (PAD_TOP + (init_agent["y"] + 0.5) * TILE_SIZE) * zoom
+    cam_x = sw * 0.5 - (init_agents[0]["x"] + 0.5) * TILE_SIZE * zoom
+    cam_y = sh * 0.5 - (PAD_TOP + (init_agents[0]["y"] + 0.5) * TILE_SIZE) * zoom
     mini_rect = pygame.Rect(0, 0, 0, 0)
+    strip_rects: dict[str, Any] = {}
 
     idx = 0
     playing = True
@@ -1129,20 +1498,33 @@ def launch_replay_window(log_path: Path) -> None:
                     playing = not playing
                 elif event.key == pygame.K_f:
                     follow_agent = not follow_agent
+                elif event.key == pygame.K_TAB:
+                    focused_id = agent_order[(agent_order.index(focused_id) + 1) % len(agent_order)]
+                elif pygame.K_1 <= event.key <= pygame.K_9:
+                    idx_k = event.key - pygame.K_1
+                    if idx_k < len(agent_order):
+                        focused_id = agent_order[idx_k]
                 elif event.key == pygame.K_RIGHT:
                     playing = False
                     idx = min(len(events), idx + 1)
                 elif event.key == pygame.K_LEFT:
                     playing = False
                     idx = max(0, idx - 1)
-            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and mini_rect.collidepoint(event.pos):
-                follow_agent = False
-                ww, wh = world_surf.get_size()
-                sw, sh = screen.get_size()
-                rel_x = (event.pos[0] - mini_rect.x) / max(1, mini_rect.width)
-                rel_y = (event.pos[1] - mini_rect.y) / max(1, mini_rect.height)
-                cam_x = sw * 0.5 - rel_x * ww * zoom
-                cam_y = sh * 0.5 - rel_y * wh * zoom
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                clicked_strip = False
+                for aid_s, rect_s in strip_rects.items():
+                    if rect_s.collidepoint(event.pos):
+                        focused_id = aid_s
+                        clicked_strip = True
+                        break
+                if not clicked_strip and mini_rect.collidepoint(event.pos):
+                    follow_agent = False
+                    ww, wh = world_surf.get_size()
+                    sw, sh = screen.get_size()
+                    rel_x = (event.pos[0] - mini_rect.x) / max(1, mini_rect.width)
+                    rel_y = (event.pos[1] - mini_rect.y) / max(1, mini_rect.height)
+                    cam_x = sw * 0.5 - rel_x * ww * zoom
+                    cam_y = sh * 0.5 - rel_y * wh * zoom
             elif event.type == pygame.MOUSEWHEEL:
                 mx, my = pygame.mouse.get_pos()
                 factor = 1.12 if event.y > 0 else 0.89
@@ -1157,12 +1539,40 @@ def launch_replay_window(log_path: Path) -> None:
             last_step_ms = now
 
         needed_depleted: set[tuple[int, int]] = set()
+        agents_state = {a["agent_id"]: dict(a) for a in init_agents}
+        envs_state = {aid: init_env for aid in agent_order}
+        trails = {a["agent_id"]: [(a["x"], a["y"])] for a in init_agents}
+        last_info = {
+            aid: {"action": "init", "outcome": "spawned", "reasoning": "Initial state.", "say": "", "latency": None, "model": model}
+            for aid in agent_order
+        }
+        cur_crops: list[dict[str, Any]] = []
+        cur_structures: list[dict[str, Any]] = []
+
         for ev in events[:idx]:
-            d = ev["result"].get("depleted_bush")
+            res = ev["result"]
+            dec = ev["decision"]
+            aid = ev.get("agent_id") or res.get("agent_id") or agent_order[0]
+            if aid in agents_state:
+                agents_state[aid] = res["agent_after"]
+                envs_state[aid] = res.get("environment", init_env)
+                trails[aid].append((res["agent_after"]["x"], res["agent_after"]["y"]))
+                last_info[aid] = {
+                    "action": dec["action"],
+                    "outcome": res["outcome"],
+                    "reasoning": dec.get("reasoning", ""),
+                    "say": dec.get("say", res.get("say", "")),
+                    "latency": dec.get("latency_ms"),
+                    "model": dec.get("model", model),
+                }
+            cur_crops = res.get("crops", cur_crops)
+            cur_structures = res.get("structures", cur_structures)
+            d = res.get("depleted_bush")
             if d is not None:
                 needed_depleted.add((int(d[0]), int(d[1])))
-            for rg in ev["result"].get("regrown_bushes", []):
+            for rg in res.get("regrown_bushes", []):
                 needed_depleted.discard((int(rg[0]), int(rg[1])))
+
         if needed_depleted != applied_depleted:
             world_surf = base_world_surf.copy()
             for bx, by in needed_depleted:
@@ -1170,24 +1580,8 @@ def launch_replay_window(log_path: Path) -> None:
             mini_surf = _build_minimap(world_surf)
             applied_depleted = needed_depleted
 
-        trail = [(init_agent["x"], init_agent["y"])] + [
-            (s["result"]["agent_after"]["x"], s["result"]["agent_after"]["y"]) for s in events[:idx]
-        ]
-        if idx == 0:
-            cur_agent = init_agent
-            cur_env = init_env
-            step_model = model
-            action, outcome, reasoning, latency = "init", "spawned", "Initial state.", None
-        else:
-            st = events[idx - 1]
-            cur_agent = st["result"]["agent_after"]
-            cur_env = st["result"].get("environment", init_env)
-            step_model = st["decision"].get("model", model)
-            action = st["decision"]["action"]
-            outcome = st["result"]["outcome"]
-            reasoning = st["decision"]["reasoning"]
-            latency = st["decision"].get("latency_ms")
-
+        cur_agent = agents_state[focused_id]
+        cur_env = envs_state[focused_id]
         if follow_agent:
             sw, sh = screen.get_size()
             target_x = sw * 0.5 - (cur_agent["x"] + 0.5) * TILE_SIZE * zoom
@@ -1197,22 +1591,53 @@ def launch_replay_window(log_path: Path) -> None:
 
         screen.fill((18, 26, 22))
         _blit_viewport(screen, world_surf, cam_x, cam_y, zoom)
+        _draw_crops_and_structures(screen, cur_crops, cur_structures, cam_x, cam_y, zoom, now)
         _draw_atmosphere_overlay(screen, cur_env, now)
-        _draw_agent_overlay(screen, font, cur_agent, cur_env, trail, cam_x, cam_y, zoom)
+
+        for idx_a, aid in enumerate(agent_order):
+            _draw_agent_overlay(
+                screen,
+                font,
+                agents_state[aid],
+                envs_state[aid],
+                trails[aid],
+                cam_x,
+                cam_y,
+                zoom,
+                color=_agent_color(idx_a),
+                focused=(aid == focused_id),
+                speech=last_info[aid]["say"],
+            )
+
         mini_rect = _draw_minimap(
-            screen, mini_surf, world_surf, cam_x, cam_y, zoom, agent=cur_agent, trail=trail
+            screen,
+            mini_surf,
+            world_surf,
+            cam_x,
+            cam_y,
+            zoom,
+            agents=[agents_state[aid] for aid in agent_order],
+            trails=trails,
+            structures=cur_structures,
+            focused_id=focused_id,
         )
+        strip_rects = _draw_agent_strip(screen, font, agent_order, agents_state, focused_id)
+
+        f_idx = agent_order.index(focused_id)
+        f_info = last_info[focused_id]
         _draw_agent_panel(
             screen,
             font,
             cur_agent,
             cur_env,
-            model=step_model,
+            model=f_info["model"],
             status_line="PLAYING [Space/Left/Right]" if playing else "PAUSED [Space/Left/Right]",
-            action=action,
-            outcome=outcome,
-            reasoning=reasoning,
-            latency_ms=latency,
+            action=f_info["action"],
+            outcome=f_info["outcome"],
+            reasoning=f_info["reasoning"],
+            say=f_info["say"],
+            latency_ms=f_info["latency"],
+            accent=_agent_color(f_idx),
         )
 
         pygame.display.flip()
