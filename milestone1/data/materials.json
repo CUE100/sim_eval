@@ -1,0 +1,98 @@
+{
+  "wood": {
+    "symbol": "w",
+    "solid": true,
+    "blocks_wind": true,
+    "insulation": 0.65,
+    "flammable": true,
+    "burn_time_s": 7200,
+    "heat_emission": 0.0,
+    "pickable": true,
+    "placeable": true,
+    "edible_food": 0.0,
+    "edible_water": 0.0
+  },
+  "stone": {
+    "symbol": "s",
+    "solid": true,
+    "blocks_wind": true,
+    "insulation": 0.85,
+    "flammable": false,
+    "sparker": true,
+    "burn_time_s": 0,
+    "heat_emission": 0.0,
+    "pickable": true,
+    "placeable": true,
+    "edible_food": 0.0,
+    "edible_water": 0.0
+  },
+  "berry": {
+    "symbol": "b",
+    "solid": false,
+    "blocks_wind": false,
+    "insulation": 0.0,
+    "flammable": false,
+    "burn_time_s": 0,
+    "heat_emission": 0.0,
+    "pickable": true,
+    "placeable": true,
+    "edible_food": 28.0,
+    "edible_water": 6.0
+  },
+  "fire": {
+    "symbol": "F",
+    "solid": false,
+    "blocks_wind": false,
+    "insulation": 0.0,
+    "flammable": false,
+    "burn_time_s": 7200,
+    "heat_emission": 18.0,
+    "pickable": false,
+    "placeable": false,
+    "edible_food": 0.0,
+    "edible_water": 0.0
+  },
+  "tree": {
+    "symbol": "T",
+    "solid": true,
+    "blocks_wind": true,
+    "insulation": 0.4,
+    "flammable": true,
+    "harvest_item": "wood",
+    "harvest_yield": 3,
+    "pickable": false,
+    "placeable": false
+  },
+  "boulder": {
+    "symbol": "O",
+    "solid": true,
+    "blocks_wind": true,
+    "insulation": 0.7,
+    "flammable": false,
+    "harvest_item": "stone",
+    "harvest_yield": 3,
+    "pickable": false,
+    "placeable": false
+  },
+  "bush": {
+    "symbol": "B",
+    "solid": false,
+    "blocks_wind": false,
+    "insulation": 0.1,
+    "flammable": true,
+    "harvest_item": "berry",
+    "harvest_yield": 2,
+    "pickable": false,
+    "placeable": false
+  },
+  "water": {
+    "symbol": "~",
+    "solid": true,
+    "blocks_wind": false,
+    "insulation": 0.0,
+    "flammable": false,
+    "drinkable": true,
+    "pickable": false,
+    "placeable": false
+  }
+}

@@ -1,0 +1,15 @@
+[
+  {
+    "inputs": ["stone", "wood"],
+    "consume": ["wood"],
+    "place_result": "fire",
+    "requires_dry": true,
+    "description": "striking stone on wood ignites a fire"
+  },
+  {
+    "inputs": ["wood", "fire"],
+    "consume": ["wood"],
+    "add_burn_s": 5400,
+    "description": "adding wood feeds an existing fire"
+  }
+]

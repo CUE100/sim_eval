@@ -1,0 +1,17 @@
+{
+  "step_seconds": 600,
+  "base_temp_c": 10.0,
+  "diurnal_amplitude_c": 12.0,
+  "peak_hour": 14.0,
+  "hypothermia_threshold_c": 4.0,
+  "wind_chill_max_c": 9.0,
+  "heat_diffusion_steps": 6,
+  "heat_decay": 0.72,
+  "weather_window_s": 10800,
+  "weather_states": [
+    { "name": "clear", "weight": 0.45, "temp_delta_c": 1.0, "wind_speed": 0.35, "wet": false },
+    { "name": "breeze", "weight": 0.25, "temp_delta_c": -1.0, "wind_speed": 0.75, "wet": false },
+    { "name": "gale", "weight": 0.15, "temp_delta_c": -2.5, "wind_speed": 1.0, "wet": false },
+    { "name": "rain", "weight": 0.15, "temp_delta_c": -3.0, "wind_speed": 0.65, "wet": true }
+  ]
+}
