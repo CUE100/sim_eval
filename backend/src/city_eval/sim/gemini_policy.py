@@ -1,5 +1,3 @@
-"""Real Gemini API policy client with clean-drop world mechanics, private memory, and rate-limit pacing."""
-
 from __future__ import annotations
 
 import json
@@ -26,10 +24,10 @@ from city_eval.sim.agent import (
 
 def _build_ssl_context() -> ssl.SSLContext:
     try:
-        import certifi  # type: ignore[import-not-found]
+        import certifi
 
         return ssl.create_default_context(cafile=certifi.where())
-    except Exception:  # noqa: BLE001
+    except Exception:
         return ssl.create_default_context()
 
 
@@ -42,18 +40,17 @@ AVAILABLE_MODELS: tuple[str, ...] = (
 )
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
-# Shared pacer across multiple agents using the same API key to avoid 429 bursts
 _PACER_LOCK = threading.Lock()
 _LAST_REQUEST_MONO = 0.0
 
 
 def load_api_key(env_path: Path | None = None) -> str:
-    """Load GEMINI_API_KEY, preferring local .env in the project over shell environment."""
-    candidates = (
-        [env_path]
-        if env_path is not None
-        else [Path.cwd() / ".env", Path(__file__).resolve().parents[3] / ".env"]
-    )
+    root = Path(__file__).resolve()
+    candidates = [env_path] if env_path is not None else [
+        Path.cwd() / ".env",
+        root.parents[4] / ".env",
+        root.parents[3] / ".env",
+    ]
     for path in candidates:
         if path is not None and path.is_file():
             for raw_line in path.read_text(encoding="utf-8").splitlines():
@@ -70,10 +67,7 @@ def load_api_key(env_path: Path | None = None) -> str:
     if key:
         return key
 
-    raise RuntimeError(
-        "GEMINI_API_KEY not found in .env file or environment. "
-        "Set GEMINI_API_KEY before running real Gemini agent evaluations."
-    )
+    raise RuntimeError("GEMINI_API_KEY not found in .env or environment.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,7 +104,6 @@ class PolicyDecision:
         }
 
 
-# Physical world reference — starts empty-handed; pursues `self.goal` if present.
 WORLD_REFERENCE = (
     "You are an autonomous agent starting empty-handed in a shared physical world with other agents. "
     "If `self.goal` is provided in your observation, pursue it in your own way.\n"
@@ -140,8 +133,6 @@ WORLD_REFERENCE = (
 
 
 class GeminiPolicy:
-    """Calls the live Gemini REST API with compact sliding-window memory and shared rate-limit pacing."""
-
     def __init__(
         self,
         *,
@@ -172,14 +163,12 @@ class GeminiPolicy:
     def cycle_model(self, step: int = 1) -> str:
         models = list(AVAILABLE_MODELS)
         if self.model in models:
-            idx = (models.index(self.model) + step) % len(models)
-            self.model = models[idx]
+            self.model = models[(models.index(self.model) + step) % len(models)]
         else:
             self.model = models[0]
         return self.model
 
     def commit_turn(self, observation: dict[str, Any], decision: PolicyDecision, outcome: str | None = None) -> None:
-        """Keep recent full observations and compress older turns into 1-line summaries to avoid TPM spikes."""
         user_payload = json.dumps(observation, separators=(",", ":"))
         self.history.append({"role": "user", "parts": [{"text": user_payload}]})
         model_text = decision.raw_text or json.dumps(
@@ -212,16 +201,20 @@ class GeminiPolicy:
         with _PACER_LOCK:
             now = time.monotonic()
             wait_s = (_LAST_REQUEST_MONO + self.min_interval_s) - now
-            if wait_s > 0.0:
-                _LAST_REQUEST_MONO = now + wait_s
-            else:
-                _LAST_REQUEST_MONO = now
+            _LAST_REQUEST_MONO = now + wait_s if wait_s > 0.0 else now
         if wait_s > 0.0:
             if interrupt_event is not None:
                 if interrupt_event.wait(wait_s) and cancel_check is not None and cancel_check():
                     raise RuntimeError("Request superseded by model switch.")
             else:
                 time.sleep(wait_s)
+
+    def _wait_retry(self, delay: float, interrupt_event: Any | None, cancel_check: Any | None) -> None:
+        if interrupt_event is not None:
+            if interrupt_event.wait(delay) and cancel_check is not None and cancel_check():
+                raise RuntimeError("Request superseded by model switch.")
+        else:
+            time.sleep(delay)
 
     def _build_request(
         self,
@@ -239,16 +232,10 @@ class GeminiPolicy:
                 "properties": {
                     "reasoning": {"type": "STRING"},
                     "memory": {"type": "STRING"},
-                    "action": {
-                        "type": "STRING",
-                        "enum": [a.value for a in ActionType],
-                    },
+                    "action": {"type": "STRING", "enum": [a.value for a in ActionType]},
                     "say": {"type": "STRING"},
                     "target": {"type": "STRING"},
-                    "item": {
-                        "type": "STRING",
-                        "enum": ["wood", "stone", "seeds"],
-                    },
+                    "item": {"type": "STRING", "enum": ["wood", "stone", "seeds"]},
                 },
                 "required": ["reasoning", "memory", "action", "say"],
             },
@@ -262,19 +249,12 @@ class GeminiPolicy:
             summary_block = "Earlier log:\n" + "\n".join(self.past_summaries[:archived_count])
             contents.append({"role": "user", "parts": [{"text": summary_block}]})
             contents.append(
-                {
-                    "role": "model",
-                    "parts": [{"text": '{"reasoning":"noted","memory":"","action":"rest","say":""}'}],
-                }
+                {"role": "model", "parts": [{"text": '{"reasoning":"noted","memory":"","action":"rest","say":""}'}]}
             )
 
         contents.extend(self.history)
-        contents.append(
-            {
-                "role": "user",
-                "parts": [{"text": json.dumps(observation, separators=(",", ":"))}],
-            }
-        )
+        contents.append({"role": "user", "parts": [{"text": json.dumps(observation, separators=(",", ":"))}]})
+
         body = {
             "systemInstruction": {"parts": [{"text": WORLD_REFERENCE}]},
             "contents": contents,
@@ -283,10 +263,7 @@ class GeminiPolicy:
         return urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": self.api_key,
-            },
+            headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key},
             method="POST",
         )
 
@@ -300,7 +277,6 @@ class GeminiPolicy:
         cancel_check: Any | None = None,
         interrupt_event: Any | None = None,
     ) -> PolicyDecision:
-        """Query the live Gemini model for the next action with pacing and backoff."""
         self._pace_request(interrupt_event, cancel_check)
         t0 = time.perf_counter()
         raw_payload: dict[str, Any] | None = None
@@ -327,7 +303,7 @@ class GeminiPolicy:
                     err_obj = json.loads(raw_err)
                     if isinstance(err_obj, dict) and "error" in err_obj:
                         msg = " ".join(str(err_obj["error"].get("message", msg)).split())
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
                 if exc.code == 400 and include_thinking and "thinking" in msg.lower():
                     include_thinking = False
@@ -337,12 +313,7 @@ class GeminiPolicy:
                     delay = min(16.0, 2.5 * (2**attempt))
                     if on_retry is not None:
                         on_retry(attempt + 1, max_attempts, f"HTTP {exc.code}", delay)
-                    if interrupt_event is not None:
-                        if interrupt_event.wait(delay):
-                            if cancel_check is not None and cancel_check():
-                                raise RuntimeError("Request superseded by model switch.") from exc
-                    else:
-                        time.sleep(delay)
+                    self._wait_retry(delay, interrupt_event, cancel_check)
                     continue
                 raise last_err from exc
             except TimeoutError as exc:
@@ -351,12 +322,7 @@ class GeminiPolicy:
                     delay = min(10.0, 2.0 * (attempt + 1))
                     if on_retry is not None:
                         on_retry(attempt + 1, max_attempts, "TIMEOUT", delay)
-                    if interrupt_event is not None:
-                        if interrupt_event.wait(delay):
-                            if cancel_check is not None and cancel_check():
-                                raise RuntimeError("Request superseded by model switch.") from exc
-                    else:
-                        time.sleep(delay)
+                    self._wait_retry(delay, interrupt_event, cancel_check)
                     continue
                 raise last_err from exc
             except urllib.error.URLError as exc:
@@ -379,27 +345,21 @@ class GeminiPolicy:
 
         try:
             parsed = json.loads(raw_text)
-            action = str(parsed["action"])
-            reasoning = str(parsed.get("reasoning", "")).strip()
-            say = str(parsed.get("say", "")).strip()
-            memory = str(parsed.get("memory", "")).strip()
-            target = str(parsed.get("target", "")).strip()
-            item = str(parsed.get("item", "")).strip()
             return PolicyDecision(
                 model=model_name,
-                action=action,
-                reasoning=reasoning,
-                say=say,
-                memory=memory,
-                target=target,
-                item=item,
+                action=str(parsed["action"]),
+                reasoning=str(parsed.get("reasoning", "")).strip(),
+                say=str(parsed.get("say", "")).strip(),
+                memory=str(parsed.get("memory", "")).strip(),
+                target=str(parsed.get("target", "")).strip(),
+                item=str(parsed.get("item", "")).strip(),
                 latency_ms=latency_ms,
                 prompt_tokens=prompt_tokens,
                 output_tokens=output_tokens,
                 parse_ok=True,
                 raw_text=raw_text,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return PolicyDecision(
                 model=model_name,
                 action="invalid_json_response",

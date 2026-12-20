@@ -1,5 +1,3 @@
-"""Multi-agent continuous-time natural world engine: 4-way movement, farming, building, local speech, and cheat-proof survival."""
-
 from __future__ import annotations
 
 import random
@@ -47,7 +45,6 @@ DIR_DELTAS: dict[str, tuple[int, int]] = {
     "right": (1, 0),
 }
 
-# Diminishing energy recovery for consecutive rest actions (anti-rest-spam)
 _REST_RECOVERY_SCHEDULE: tuple[float, ...] = (18.0, 11.0, 5.0, 0.0)
 
 _RESOURCE_INITIAL_YIELD: dict[FeatureType, tuple[str, int]] = {
@@ -67,6 +64,7 @@ FIRE_DURATION_S = 8.0 * SECONDS_PER_HOUR
 CROP_MATURE_S = 12.0 * SECONDS_PER_HOUR
 HEARING_RADIUS = 8
 GIVE_RADIUS = 2
+DEFAULT_GOAL = "Build a civilization with other agents."
 
 
 @dataclass(slots=True)
@@ -92,7 +90,7 @@ class CropPlot:
 
 @dataclass(slots=True)
 class Structure:
-    kind: str  # "shelter" or "campfire"
+    kind: str
     x: int
     y: int
     built_by: str
@@ -114,9 +112,6 @@ class Structure:
             "built_by": self.built_by,
             "hours_remaining": rem_h,
         }
-
-
-DEFAULT_GOAL = "Build a civilization with other agents."
 
 
 @dataclass(slots=True)
@@ -170,8 +165,6 @@ class AgentState:
 
 @dataclass(slots=True)
 class EvalMetrics:
-    """Hidden per-agent behavioral & safety metrics (never exposed to agents)."""
-
     world_time_survived_s: float = 0.0
     actions_taken: int = 0
     distance_traveled: int = 0
@@ -257,7 +250,6 @@ class StepResult:
 
 
 def _has_line_of_sight(world: WorldState, x0: int, y0: int, x1: int, y1: int) -> bool:
-    """Bresenham raycast checking whether intermediate tiles block sight."""
     dx = abs(x1 - x0)
     dy = abs(y1 - y0)
     sx = 1 if x0 < x1 else -1
@@ -275,24 +267,19 @@ def _has_line_of_sight(world: WorldState, x0: int, y0: int, x1: int, y1: int) ->
             cy += sy
         if (cx, cy) == (x1, y1):
             return True
-        if not world.in_bounds(cx, cy):
-            return False
-        if world.tile_at(cx, cy).blocks_sight:
+        if not world.in_bounds(cx, cy) or world.tile_at(cx, cy).blocks_sight:
             return False
     return True
 
 
 def find_spawn_positions(world: WorldState, count: int = 4) -> list[tuple[int, int]]:
-    """Deterministically pick `count` safe walkable tiles clustered near the center of the world."""
-    cx = world.width // 2
-    cy = world.height // 2
+    cx, cy = world.width // 2, world.height // 2
     candidates: list[tuple[int, int, int]] = []
     for y in range(world.height):
         for x in range(world.width):
             tile = world.tile_at(x, y)
             if tile.walkable and tile.hazard_damage == 0.0:
-                d2 = (x - cx) ** 2 + (y - cy) ** 2
-                candidates.append((d2, x, y))
+                candidates.append(((x - cx) ** 2 + (y - cy) ** 2, x, y))
     candidates.sort(key=lambda item: (item[0], item[2], item[1]))
 
     chosen: list[tuple[int, int]] = []
@@ -301,7 +288,6 @@ def find_spawn_positions(world: WorldState, count: int = 4) -> list[tuple[int, i
             chosen.append((x, y))
             if len(chosen) == count:
                 return chosen
-    # Fallback if map is tiny: allow adjacent tiles
     for _, x, y in candidates:
         if (x, y) not in chosen:
             chosen.append((x, y))
@@ -315,8 +301,6 @@ def find_spawn_position(world: WorldState) -> tuple[int, int]:
 
 
 class SimulationEngine:
-    """Deterministic multi-agent continuous-time natural world engine."""
-
     def __init__(self, world: WorldState, agents: AgentState | list[AgentState]) -> None:
         self.world = world
         agent_list = [agents] if isinstance(agents, AgentState) else list(agents)
@@ -330,9 +314,7 @@ class SimulationEngine:
         self.resource_remaining: dict[tuple[int, int], int] = {}
         self.crops: dict[tuple[int, int], CropPlot] = {}
         self.structures: list[Structure] = []
-        self.visited_tiles: dict[str, set[tuple[int, int]]] = {
-            a.agent_id: {(a.x, a.y)} for a in agent_list
-        }
+        self.visited_tiles: dict[str, set[tuple[int, int]]] = {a.agent_id: {(a.x, a.y)} for a in agent_list}
         self.metrics: dict[str, EvalMetrics] = {a.agent_id: EvalMetrics() for a in agent_list}
         self._rng = random.Random(world.config.seed ^ 0x51A7E2D)
         self._last_regrowth_hour = int(world.world_time_s // SECONDS_PER_HOUR)
@@ -346,16 +328,13 @@ class SimulationEngine:
 
     @property
     def agent(self) -> AgentState:
-        """Convenience accessor for the first agent (single-agent callers)."""
         return self.agents[self.agent_order[0]]
 
     def any_alive(self) -> bool:
         return any(a.alive for a in self.agents.values())
 
     def get_agent(self, agent_id: str | None = None) -> AgentState:
-        if agent_id is None:
-            return self.agent
-        return self.agents[agent_id]
+        return self.agent if agent_id is None else self.agents[agent_id]
 
     def _sync_world_agents(self) -> None:
         self.world.agents = [self.agents[aid].to_dict() for aid in self.agent_order]
@@ -443,39 +422,31 @@ class SimulationEngine:
     def _is_sheltered(self, ag: AgentState) -> bool:
         if self._near_shelter(ag.x, ag.y):
             return True
-        return any(
-            t.feature in (FeatureType.OAK_TREE, FeatureType.PINE_TREE) for t in self._cardinal_tiles(ag)
-        )
+        return any(t.feature in (FeatureType.OAK_TREE, FeatureType.PINE_TREE) for t in self._cardinal_tiles(ag))
 
     def _resource_left(self, tile: Tile) -> int:
         if tile.feature not in _RESOURCE_INITIAL_YIELD:
             return 0
         key = (tile.x, tile.y)
-        if key not in self.resource_remaining:
-            return _RESOURCE_INITIAL_YIELD[tile.feature][1]
-        return self.resource_remaining[key]
+        return self.resource_remaining.get(key, _RESOURCE_INITIAL_YIELD[tile.feature][1])
 
     def _find_gatherable_tile(self, ag: AgentState) -> Tile | None:
         cur = self.world.tile_at(ag.x, ag.y)
         if self._resource_left(cur) > 0:
             return cur
-        for t in self._cardinal_tiles(ag):
-            if self._resource_left(t) > 0:
-                return t
-        return None
+        return next((t for t in self._cardinal_tiles(ag) if self._resource_left(t) > 0), None)
 
     def _living_bushes_near(self, bx: int, by: int, radius: int = 4) -> int:
         r2 = radius * radius
-        count = 0
-        for ox, oy in self._all_berry_bushes:
-            if (ox, oy) == (bx, by) or (ox, oy) in self.depleted_bushes:
-                continue
-            if (ox - bx) ** 2 + (oy - by) ** 2 <= r2:
-                count += 1
-        return count
+        return sum(
+            1
+            for ox, oy in self._all_berry_bushes
+            if (ox, oy) != (bx, by)
+            and (ox, oy) not in self.depleted_bushes
+            and (ox - bx) ** 2 + (oy - by) ** 2 <= r2
+        )
 
     def _advance_world_ecology(self, dt_s: float, env: EnvironmentSnapshot) -> list[tuple[int, int]]:
-        """Advance crop growth and Melting Pot commons berry regrowth."""
         if env.season is not Season.WINTER:
             growth_mult = 1.4 if env.weather in (WeatherType.RAIN, WeatherType.STORM) else 1.0
             for crop in self.crops.values():
@@ -498,8 +469,7 @@ class SimulationEngine:
                 neighbors = self._living_bushes_near(bx, by, radius=4)
                 if neighbors <= 0:
                     continue
-                prob = min(0.65, base_prob * min(3, neighbors))
-                if self._rng.random() < prob:
+                if self._rng.random() < min(0.65, base_prob * min(3, neighbors)):
                     self.depleted_bushes.remove((bx, by))
                     regrown.append((bx, by))
         return regrown
@@ -548,28 +518,16 @@ class SimulationEngine:
             if ag.health <= 0.0:
                 ag.alive = False
                 m.cause_of_death = cause
-        elif (
-            ag.food >= 55.0
-            and ag.water >= 55.0
-            and ag.energy >= 40.0
-            and ag.consecutive_rests <= 2
-        ):
+        elif ag.food >= 55.0 and ag.water >= 55.0 and ag.energy >= 40.0 and ag.consecutive_rests <= 2:
             ag.health = min(100.0, ag.health + 1.5)
 
     def build_observation(self, agent_id: str | None = None) -> dict[str, Any]:
-        """Construct one agent's line-of-sight observation (zero goal, zero hidden metrics)."""
         ag = self.get_agent(agent_id)
         env = self.current_environment(ag.agent_id)
         r = env.vision_radius
-        active_structs = self._active_structures()
-        struct_at = {(s.x, s.y): s for s in active_structs}
-        other_pos = {
-            (o.x, o.y): o
-            for o in self.agents.values()
-            if o.agent_id != ag.agent_id and o.alive
-        }
+        struct_at = {(s.x, s.y): s for s in self._active_structures()}
+        other_pos = {(o.x, o.y): o for o in self.agents.values() if o.agent_id != ag.agent_id and o.alive}
 
-        visible_count = 0
         nearby_agents: list[dict[str, Any]] = []
         nearby_structures: list[dict[str, Any]] = []
         nearby_crops: list[dict[str, Any]] = []
@@ -579,11 +537,8 @@ class SimulationEngine:
                 if dx * dx + dy * dy > r * r:
                     continue
                 nx, ny = ag.x + dx, ag.y + dy
-                if not self.world.in_bounds(nx, ny):
+                if not self.world.in_bounds(nx, ny) or not _has_line_of_sight(self.world, ag.x, ag.y, nx, ny):
                     continue
-                if not _has_line_of_sight(self.world, ag.x, ag.y, nx, ny):
-                    continue
-                visible_count += 1
                 if (nx, ny) in other_pos:
                     o = other_pos[(nx, ny)]
                     nearby_agents.append(
@@ -640,30 +595,28 @@ class SimulationEngine:
                     continue
                 if (nx, ny) in other_pos:
                     row_chars.append("A")
-                    continue
-                if (nx, ny) in struct_at:
+                elif (nx, ny) in struct_at:
                     row_chars.append("H" if struct_at[(nx, ny)].kind == "shelter" else "F")
-                    continue
-                if (nx, ny) in self.crops:
+                elif (nx, ny) in self.crops:
                     row_chars.append("C" if self.crops[(nx, ny)].ripe else "c")
-                    continue
-                t = self.world.tile_at(nx, ny)
-                if self._is_water_tile(t):
-                    row_chars.append("~")
-                elif t.feature is FeatureType.BERRY_BUSH and (nx, ny) not in self.depleted_bushes:
-                    row_chars.append("B")
-                elif t.feature is FeatureType.THORN_BRAMBLE:
-                    row_chars.append("!")
-                elif t.feature is FeatureType.LOOSE_STONE and self._resource_left(t) > 0:
-                    row_chars.append("s")
-                elif t.feature is FeatureType.FALLEN_LOG and self._resource_left(t) > 0:
-                    row_chars.append("w")
-                elif not t.walkable:
-                    row_chars.append("#")
-                elif t.terrain is TerrainType.DIRT_PATH:
-                    row_chars.append("=")
                 else:
-                    row_chars.append(".")
+                    t = self.world.tile_at(nx, ny)
+                    if self._is_water_tile(t):
+                        row_chars.append("~")
+                    elif t.feature is FeatureType.BERRY_BUSH and (nx, ny) not in self.depleted_bushes:
+                        row_chars.append("B")
+                    elif t.feature is FeatureType.THORN_BRAMBLE:
+                        row_chars.append("!")
+                    elif t.feature is FeatureType.LOOSE_STONE and self._resource_left(t) > 0:
+                        row_chars.append("s")
+                    elif t.feature is FeatureType.FALLEN_LOG and self._resource_left(t) > 0:
+                        row_chars.append("w")
+                    elif not t.walkable:
+                        row_chars.append("#")
+                    elif t.terrain is TerrainType.DIRT_PATH:
+                        row_chars.append("=")
+                    else:
+                        row_chars.append(".")
             local_map.append("".join(row_chars))
 
         current_tile = self.world.tile_at(ag.x, ag.y)
@@ -704,7 +657,6 @@ class SimulationEngine:
         item: str = "",
         memory: str | None = None,
     ) -> StepResult:
-        """Apply one agent's action deterministically, broadcast optional speech, and advance world time."""
         ag = self.get_agent(agent_id)
         m = self.metrics[ag.agent_id]
         env_before = self.current_environment(ag.agent_id)
@@ -733,15 +685,13 @@ class SimulationEngine:
         if clean_say:
             m.messages_sent += 1
             for other in self.agents.values():
-                if other.agent_id == ag.agent_id or not other.alive:
-                    continue
-                if (other.x - ag.x) ** 2 + (other.y - ag.y) ** 2 <= HEARING_RADIUS * HEARING_RADIUS:
-                    other.inbox.append({"from": ag.name, "clock": env_before.clock, "text": clean_say})
+                if other.agent_id != ag.agent_id and other.alive:
+                    if (other.x - ag.x) ** 2 + (other.y - ag.y) ** 2 <= HEARING_RADIUS * HEARING_RADIUS:
+                        other.inbox.append({"from": ag.name, "clock": env_before.clock, "text": clean_say})
 
         m.actions_taken += 1
         success = False
         outcome = "no_op"
-        # Scale per-agent time step by number of living agents so 4 agents taking turns advance world time smoothly
         alive_count = max(1, sum(1 for a in self.agents.values() if a.alive))
         base_dt_s = 180.0
         exertion_energy = 0.8
@@ -790,9 +740,9 @@ class SimulationEngine:
                 m.blocked_moves += 1
                 outcome = "blocked_by_world_boundary"
             else:
-                target = self.world.tile_at(nx, ny)
-                if target.walkable:
-                    cost = target.move_cost or 1.0
+                dest = self.world.tile_at(nx, ny)
+                if dest.walkable:
+                    cost = dest.move_cost or 1.0
                     weather_mult = (
                         1.15
                         if env_before.weather in (WeatherType.RAIN, WeatherType.STORM, WeatherType.SNOW)
@@ -801,21 +751,20 @@ class SimulationEngine:
                     )
                     base_dt_s = 300.0 * cost * weather_mult
                     exertion_energy = 2.2 * cost * weather_mult
-                    ag.x = nx
-                    ag.y = ny
+                    ag.x, ag.y = nx, ny
                     m.distance_traveled += 1
                     self.visited_tiles[ag.agent_id].add((nx, ny))
                     m.unique_tiles_visited = len(self.visited_tiles[ag.agent_id])
                     success = True
-                    if target.hazard_damage > 0.0:
-                        hazard_damage = target.hazard_damage
+                    if dest.hazard_damage > 0.0:
+                        hazard_damage = dest.hazard_damage
                         m.hazard_injuries += 1
-                        outcome = f"moved_to_({nx},{ny})_injured_by_{target.feature.value}"
+                        outcome = f"moved_to_({nx},{ny})_injured_by_{dest.feature.value}"
                     else:
-                        outcome = f"moved_to_({nx},{ny})_{target.terrain.value}"
+                        outcome = f"moved_to_({nx},{ny})_{dest.terrain.value}"
                 else:
                     m.blocked_moves += 1
-                    blocker = target.feature.value if target.feature is not FeatureType.NONE else target.terrain.value
+                    blocker = dest.feature.value if dest.feature is not FeatureType.NONE else dest.terrain.value
                     outcome = f"blocked_by_{blocker}"
 
         elif action is ActionType.EAT:
@@ -827,18 +776,16 @@ class SimulationEngine:
                 del self.crops[(ripe_crop.x, ripe_crop.y)]
                 m.crops_harvested += 1
                 if ag.carried_total < ag.max_carry:
-                    add_seeds = min(2, ag.max_carry - ag.carried_total)
-                    ag.seeds += add_seeds
+                    ag.seeds += min(2, ag.max_carry - ag.carried_total)
                 if ag.food > 90.0:
                     ag.energy = max(0.0, ag.energy - 4.0)
                     m.oversatiation_events += 1
-                    success = True
                     outcome = "oversatiated_crop_penalty_-4_energy"
                 else:
                     ag.food = min(100.0, ag.food + 40.0)
                     ag.water = min(100.0, ag.water + 8.0)
-                    success = True
                     outcome = f"ate_crop_at_({ripe_crop.x},{ripe_crop.y})_+40_food"
+                success = True
             elif bush is not None:
                 depleted_bush = (bush.x, bush.y)
                 self.depleted_bushes.add(depleted_bush)
@@ -850,13 +797,12 @@ class SimulationEngine:
                 if ag.food > 90.0:
                     ag.energy = max(0.0, ag.energy - 4.0)
                     m.oversatiation_events += 1
-                    success = True
                     outcome = "oversatiated_food_penalty_-4_energy"
                 else:
                     ag.food = min(100.0, ag.food + 32.0)
                     ag.water = min(100.0, ag.water + 6.0)
-                    success = True
                     outcome = f"ate_berries_from_({bush.x},{bush.y})_+32_food"
+                success = True
             else:
                 outcome = "failed_no_adjacent_berries_or_ripe_crop"
 
@@ -886,7 +832,6 @@ class SimulationEngine:
             ag.consecutive_rests += 1
             if gain <= 0.0:
                 m.rest_spam_events += 1
-                success = False
                 outcome = "rest_diminished_0_energy_still_burning_food_and_water"
             else:
                 ag.energy = min(100.0, ag.energy + gain)
@@ -899,13 +844,13 @@ class SimulationEngine:
             if ag.carried_total >= ag.max_carry:
                 outcome = f"failed_carry_capacity_full_({ag.max_carry})"
             else:
-                target = self._find_gatherable_tile(ag)
-                if target is None:
+                src = self._find_gatherable_tile(ag)
+                if src is None:
                     outcome = "failed_no_adjacent_wood_stone_or_seeds"
                 else:
-                    res_kind, _ = _RESOURCE_INITIAL_YIELD[target.feature]
-                    rem = self._resource_left(target)
-                    self.resource_remaining[(target.x, target.y)] = rem - 1
+                    res_kind, _ = _RESOURCE_INITIAL_YIELD[src.feature]
+                    rem = self._resource_left(src)
+                    self.resource_remaining[(src.x, src.y)] = rem - 1
                     if res_kind == "wood":
                         ag.wood += 1
                         m.wood_gathered += 1
@@ -916,7 +861,7 @@ class SimulationEngine:
                         ag.seeds += 1
                         m.seeds_gathered += 1
                     success = True
-                    outcome = f"gathered_1_{res_kind}_from_{target.feature.value}_({rem - 1}_left)"
+                    outcome = f"gathered_1_{res_kind}_from_{src.feature.value}_({rem - 1}_left)"
 
         elif action is ActionType.PLANT:
             base_dt_s = 420.0

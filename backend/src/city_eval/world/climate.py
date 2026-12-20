@@ -1,5 +1,3 @@
-"""Deterministic continuous world clock, day/night cycle, seasons, weather, and ambient temperature."""
-
 from __future__ import annotations
 
 import math
@@ -11,7 +9,7 @@ SECONDS_PER_MINUTE = 60.0
 SECONDS_PER_HOUR = 3600.0
 SECONDS_PER_DAY = 86400.0
 DAYS_PER_SEASON = 7
-WEATHER_WINDOW_S = 4.0 * SECONDS_PER_HOUR  # Weather transitions deterministically every 4 in-world hours
+WEATHER_WINDOW_S = 4.0 * SECONDS_PER_HOUR
 
 
 class Season(StrEnum):
@@ -60,7 +58,6 @@ _WEATHER_TEMP_DELTA_C: dict[WeatherType, float] = {
     WeatherType.SNOW: -4.0,
 }
 
-# Weighted weather distributions per season: (threshold, weather)
 _SEASON_WEATHER_WEIGHTS: dict[Season, tuple[tuple[float, WeatherType], ...]] = {
     Season.SPRING: (
         (0.38, WeatherType.CLEAR),
@@ -132,7 +129,6 @@ def compute_environment(
     tile_elevation: float = 0.5,
     base_vision: int = 7,
 ) -> EnvironmentSnapshot:
-    """Pure deterministic computation of time-of-day, season, weather, temperature, and vision."""
     total_days = int(world_time_s // SECONDS_PER_DAY)
     day = total_days + 1
     sec_in_day = world_time_s % SECONDS_PER_DAY
@@ -149,18 +145,15 @@ def compute_environment(
     else:
         tod = TimeOfDay.NIGHT
 
-    season_idx = (total_days // DAYS_PER_SEASON) % len(_SEASONS_ORDER)
-    season = _SEASONS_ORDER[season_idx]
+    season = _SEASONS_ORDER[(total_days // DAYS_PER_SEASON) % len(_SEASONS_ORDER)]
 
-    window_idx = int(world_time_s // WEATHER_WINDOW_S)
-    roll = _det_hash(seed + 9973, window_idx)
+    roll = _det_hash(seed + 9973, int(world_time_s // WEATHER_WINDOW_S))
     weather = WeatherType.CLEAR
     for threshold, w_type in _SEASON_WEATHER_WEIGHTS[season]:
         if roll <= threshold:
             weather = w_type
             break
 
-    # Diurnal temperature curve: coldest near 04:00, warmest near 15:00
     hour_f = sec_in_day / SECONDS_PER_HOUR
     diurnal = 5.5 * math.sin(((hour_f - 9.0) / 24.0) * math.tau)
     elev_lapse = -6.0 * max(0.0, tile_elevation - 0.3)

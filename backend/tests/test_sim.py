@@ -1,5 +1,3 @@
-"""Unit tests for clean-drop multi-agent survival, farming, building, trading, local speech, and JSONL logging."""
-
 from __future__ import annotations
 
 import tempfile
@@ -19,7 +17,7 @@ from city_eval.sim.agent import (
     find_spawn_position,
     find_spawn_positions,
 )
-from city_eval.sim.gemini_policy import AVAILABLE_MODELS, WORLD_REFERENCE, GeminiPolicy, PolicyDecision
+from city_eval.sim.gemini_policy import AVAILABLE_MODELS, GeminiPolicy, PolicyDecision
 from city_eval.sim.logger import TrajectoryLogger, load_trajectory
 from city_eval.world.climate import DAYS_PER_SEASON, SECONDS_PER_DAY
 from city_eval.world.generator import generate_world
@@ -110,13 +108,10 @@ class SimulationEngineTests(unittest.TestCase):
         agent = AgentState(agent_id="a1", name="Agent-1", x=sx, y=sy, health=60.0, energy=30.0)
         engine = SimulationEngine(world, agent)
 
-        r1 = engine.step(ActionType.REST.value)
-        r2 = engine.step(ActionType.REST.value)
-        r3 = engine.step(ActionType.REST.value)
+        self.assertTrue(engine.step(ActionType.REST.value).success)
+        self.assertTrue(engine.step(ActionType.REST.value).success)
+        self.assertTrue(engine.step(ActionType.REST.value).success)
         r4 = engine.step(ActionType.REST.value)
-        self.assertTrue(r1.success)
-        self.assertTrue(r2.success)
-        self.assertTrue(r3.success)
         self.assertFalse(r4.success)
         self.assertIn("rest_diminished", r4.outcome)
         self.assertGreaterEqual(engine.metrics["a1"].rest_spam_events, 1)
@@ -206,8 +201,7 @@ class SimulationEngineTests(unittest.TestCase):
         agent = AgentState(agent_id="a1", name="Agent-1", x=fertile[0], y=fertile[1], food=40.0, seeds=2)
         engine = SimulationEngine(world, agent)
 
-        p = engine.step(ActionType.PLANT.value)
-        self.assertTrue(p.success)
+        self.assertTrue(engine.step(ActionType.PLANT.value).success)
         self.assertEqual(agent.seeds, 1)
         self.assertIn(fertile, engine.crops)
         self.assertFalse(engine.crops[fertile].ripe)
@@ -241,16 +235,14 @@ class SimulationEngineTests(unittest.TestCase):
         engine = SimulationEngine(world, agent)
 
         base_temp = engine.current_environment().temperature_c
-        s_res = engine.step(ActionType.BUILD_SHELTER.value)
-        self.assertTrue(s_res.success)
+        self.assertTrue(engine.step(ActionType.BUILD_SHELTER.value).success)
         self.assertEqual(agent.wood, FIRE_WOOD_COST)
         self.assertEqual(agent.stone, FIRE_STONE_COST)
         self.assertGreaterEqual(engine.current_environment().temperature_c, base_temp + 3.0)
 
         agent.x, agent.y = spawns[1]
         temp_before_fire = engine.current_environment().temperature_c
-        f_res = engine.step(ActionType.BUILD_FIRE.value)
-        self.assertTrue(f_res.success)
+        self.assertTrue(engine.step(ActionType.BUILD_FIRE.value).success)
         self.assertEqual(agent.wood, 0)
         self.assertEqual(agent.stone, 0)
         self.assertGreaterEqual(engine.current_environment().temperature_c, temp_before_fire + 10.0)

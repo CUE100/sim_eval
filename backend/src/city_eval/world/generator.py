@@ -1,5 +1,3 @@
-"""Deterministic procedural generator for a grounded, large-scale natural Earth environment."""
-
 from __future__ import annotations
 
 import math
@@ -12,8 +10,7 @@ from city_eval.world.types import FeatureType, TerrainType, Tile, WorldConfig, W
 def _normalize_grid(grid: list[list[float]]) -> list[list[float]]:
     flat = [v for row in grid for v in row]
     lo = min(flat)
-    hi = max(flat)
-    span = hi - lo
+    span = max(flat) - lo
     if span <= 1e-9:
         return [[0.5 for _ in row] for row in grid]
     return [[(v - lo) / span for v in row] for row in grid]
@@ -30,7 +27,6 @@ def _carve_stream(
     horizontal: bool | None = None,
     width_scale: float = 1.0,
 ) -> set[tuple[int, int]]:
-    """Carve a meandering natural river/stream and lake basin scaled to map size."""
     water_cells: set[tuple[int, int]] = set()
     if horizontal is None:
         horizontal = rng.random() < 0.65
@@ -84,7 +80,6 @@ def _carve_dirt_trail(
     *,
     horizontal: bool = True,
 ) -> set[tuple[int, int]]:
-    """Trace an organic footpath across walkable land, avoiding water."""
     trail: set[tuple[int, int]] = set()
     base = rng.uniform((height if horizontal else width) * 0.22, (height if horizontal else width) * 0.78)
     phase = rng.uniform(0.0, math.tau)
@@ -102,17 +97,13 @@ def _carve_dirt_trail(
             trail.add((x, y))
             prev_x, prev_y = (x - 1, y - 1)
             alt_x, alt_y = (x, y - 1) if horizontal else (x - 1, y)
-            if (prev_x, prev_y) in trail and terrain_grid[alt_y][alt_x] in (
-                TerrainType.GRASS,
-                TerrainType.FIELD,
-            ):
+            if (prev_x, prev_y) in trail and terrain_grid[alt_y][alt_x] in (TerrainType.GRASS, TerrainType.FIELD):
                 terrain_grid[alt_y][alt_x] = TerrainType.DIRT_PATH
                 trail.add((alt_x, alt_y))
     return trail
 
 
 def generate_world(config: WorldConfig | None = None) -> WorldState:
-    """Generate a deterministic, grounded natural Earth world (no city or buildings)."""
     cfg = config or WorldConfig()
     rng = random.Random(cfg.seed)
     w, h = cfg.width, cfg.height
@@ -122,48 +113,22 @@ def generate_world(config: WorldConfig | None = None) -> WorldState:
     moist_scale = 0.075 / (macro_scale**0.55)
     forest_scale = 0.13 / (macro_scale**0.45)
 
-    raw_elev = [
-        [fbm_2d(x * elev_scale, y * elev_scale, cfg.seed + 17, octaves=4) for x in range(w)]
-        for y in range(h)
-    ]
-    raw_moist = [
-        [fbm_2d(x * moist_scale, y * moist_scale, cfg.seed + 7919, octaves=4) for x in range(w)]
-        for y in range(h)
-    ]
-    raw_forest = [
-        [fbm_2d(x * forest_scale, y * forest_scale, cfg.seed + 31337, octaves=3) for x in range(w)]
-        for y in range(h)
-    ]
-
-    elevation = _normalize_grid(raw_elev)
-    moisture = _normalize_grid(raw_moist)
-    forest = _normalize_grid(raw_forest)
+    elevation = _normalize_grid(
+        [[fbm_2d(x * elev_scale, y * elev_scale, cfg.seed + 17, octaves=4) for x in range(w)] for y in range(h)]
+    )
+    moisture = _normalize_grid(
+        [[fbm_2d(x * moist_scale, y * moist_scale, cfg.seed + 7919, octaves=4) for x in range(w)] for y in range(h)]
+    )
+    forest = _normalize_grid(
+        [[fbm_2d(x * forest_scale, y * forest_scale, cfg.seed + 31337, octaves=3) for x in range(w)] for y in range(h)]
+    )
 
     main_horiz = rng.random() < 0.65
     _carve_stream(elevation, moisture, w, h, rng, cfg.water_level, horizontal=main_horiz, width_scale=1.0)
     if w * h >= 6400:
-        _carve_stream(
-            elevation,
-            moisture,
-            w,
-            h,
-            rng,
-            cfg.water_level,
-            horizontal=not main_horiz,
-            width_scale=0.65,
-        )
+        _carve_stream(elevation, moisture, w, h, rng, cfg.water_level, horizontal=not main_horiz, width_scale=0.65)
     if w * h >= 25000:
-        # Second tributary stream for very large wilderness maps
-        _carve_stream(
-            elevation,
-            moisture,
-            w,
-            h,
-            rng,
-            cfg.water_level,
-            horizontal=main_horiz,
-            width_scale=0.55,
-        )
+        _carve_stream(elevation, moisture, w, h, rng, cfg.water_level, horizontal=main_horiz, width_scale=0.55)
 
     terrain_grid: list[list[TerrainType]] = []
     deep_cutoff = cfg.water_level * 0.62
@@ -216,8 +181,7 @@ def generate_world(config: WorldConfig | None = None) -> WorldState:
             variant = rng.randint(0, 3)
             feature = FeatureType.NONE
 
-            on_trail = (x, y) in trail_cells
-            if not on_trail:
+            if (x, y) not in trail_cells:
                 if terrain is TerrainType.GRASS:
                     tree_prob = cfg.tree_density * (1.85 if f_val > 0.54 else 0.18)
                     roll = rng.random()
@@ -256,17 +220,7 @@ def generate_world(config: WorldConfig | None = None) -> WorldState:
                     elif roll < cfg.rock_density * 3.8:
                         feature = FeatureType.LOOSE_STONE
 
-            tile_row.append(
-                Tile(
-                    x=x,
-                    y=y,
-                    terrain=terrain,
-                    elevation=e,
-                    moisture=m,
-                    feature=feature,
-                    variant=variant,
-                )
-            )
+            tile_row.append(Tile(x=x, y=y, terrain=terrain, elevation=e, moisture=m, feature=feature, variant=variant))
         tiles.append(tile_row)
 
     return WorldState(config=cfg, tiles=tiles, world_time_s=cfg.start_time_s, agents=[])

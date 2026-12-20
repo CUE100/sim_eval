@@ -1,12 +1,9 @@
-"""Pure-Python deterministic 2D value noise and fractal Brownian motion (fBm)."""
-
 from __future__ import annotations
 
 import math
 
 
 def _hash_2d(ix: int, iy: int, seed: int) -> float:
-    """Deterministic hash mapping (ix, iy, seed) -> [0.0, 1.0]."""
     n = (ix * 374761393) ^ (iy * 668265263) ^ (seed * 1442695041)
     n = (n ^ (n >> 13)) * 1274126177
     n = n ^ (n >> 16)
@@ -18,7 +15,6 @@ def _smoothstep(t: float) -> float:
 
 
 def value_noise_2d(x: float, y: float, seed: int) -> float:
-    """Smoothly interpolated 2D value noise in [0.0, 1.0]."""
     x0 = math.floor(x)
     y0 = math.floor(y)
     tx = _smoothstep(x - x0)
@@ -43,7 +39,6 @@ def fbm_2d(
     lacunarity: float = 2.0,
     gain: float = 0.5,
 ) -> float:
-    """Multi-octave fractal Brownian motion normalized to [0.0, 1.0]."""
     amplitude = 1.0
     frequency = 1.0
     total = 0.0

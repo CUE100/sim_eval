@@ -1,5 +1,3 @@
-"""Core strictly typed data structures for the grounded natural world."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -99,7 +97,7 @@ class WorldConfig:
     field_threshold: float = 0.56
     tree_density: float = 0.24
     rock_density: float = 0.035
-    start_time_s: float = 8.0 * 3600.0  # Day 1, 08:00 AM
+    start_time_s: float = 8.0 * 3600.0
 
     def __post_init__(self) -> None:
         if self.width < 12 or self.height < 12:
@@ -148,9 +146,7 @@ class Tile:
 
     @property
     def move_cost(self) -> float | None:
-        if not self.walkable:
-            return None
-        return TERRAIN_MOVE_COST[self.terrain]
+        return TERRAIN_MOVE_COST[self.terrain] if self.walkable else None
 
     def to_dict(self) -> dict[str, Any]:
         return {

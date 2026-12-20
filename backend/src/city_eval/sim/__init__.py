@@ -1,5 +1,3 @@
-"""Simulation engine, real Gemini LLM policy, and structured JSONL trajectory logging."""
-
 from city_eval.sim.agent import (
     ActionType,
     AgentState,

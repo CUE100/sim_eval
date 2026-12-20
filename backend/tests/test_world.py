@@ -1,5 +1,3 @@
-"""Unit tests verifying determinism, large world scaling, climate, and invariants."""
-
 from __future__ import annotations
 
 import json
@@ -13,9 +11,7 @@ from city_eval.world.types import FeatureType, TerrainType, WorldConfig
 class WorldGeneratorTests(unittest.TestCase):
     def test_seed_determinism(self) -> None:
         cfg = WorldConfig(width=40, height=30, seed=1337)
-        w1 = generate_world(cfg)
-        w2 = generate_world(cfg)
-        self.assertEqual(w1.to_dict(), w2.to_dict())
+        self.assertEqual(generate_world(cfg).to_dict(), generate_world(cfg).to_dict())
 
     def test_different_seeds_produce_distinct_worlds(self) -> None:
         w1 = generate_world(WorldConfig(width=32, height=24, seed=1))
@@ -32,9 +28,7 @@ class WorldGeneratorTests(unittest.TestCase):
         tc = summary["terrain_counts"]
         self.assertGreater(tc[TerrainType.GRASS.value], 0)
         self.assertGreater(tc[TerrainType.FIELD.value], 0)
-        self.assertGreater(
-            tc[TerrainType.DEEP_WATER.value] + tc[TerrainType.SHALLOW_WATER.value], 0
-        )
+        self.assertGreater(tc[TerrainType.DEEP_WATER.value] + tc[TerrainType.SHALLOW_WATER.value], 0)
 
         fc = summary["feature_counts"]
         self.assertGreater(fc[FeatureType.OAK_TREE.value] + fc[FeatureType.PINE_TREE.value], 0)
@@ -63,8 +57,7 @@ class WorldGeneratorTests(unittest.TestCase):
         self.assertEqual(payload["agents"], [])
         self.assertEqual(world.width, 256)
         self.assertEqual(world.height, 192)
-        summary = world.summary()
-        self.assertGreater(summary["walkable_ratio"], 0.40)
+        self.assertGreater(world.summary()["walkable_ratio"], 0.40)
         encoded = json.dumps(payload)
         self.assertEqual(json.loads(encoded)["config"]["seed"], 42)
 

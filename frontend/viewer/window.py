@@ -1,5 +1,3 @@
-"""Native 2.5D desktop window viewer powered by pygame-ce (multi-agent, farming, building, speech, live & replay)."""
-
 from __future__ import annotations
 
 import math
@@ -20,12 +18,12 @@ TILE_SIZE = 32
 PAD_TOP = 28
 
 AGENT_COLORS: tuple[tuple[int, int, int], ...] = (
-    (232, 96, 70),   # Agent-1 coral
-    (76, 178, 240),  # Agent-2 sky blue
-    (242, 186, 66),  # Agent-3 amber
-    (176, 124, 242), # Agent-4 violet
-    (96, 214, 152),  # Agent-5 mint
-    (240, 120, 182), # Agent-6 rose
+    (232, 96, 70),
+    (76, 178, 240),
+    (242, 186, 66),
+    (176, 124, 242),
+    (96, 214, 152),
+    (240, 120, 182),
 )
 
 TERRAIN_COLORS: dict[TerrainType, list[tuple[int, int, int]]] = {
@@ -66,7 +64,6 @@ def _tile_or_none(world: WorldState, x: int, y: int) -> Tile | None:
 
 
 def render_world_surface(world: WorldState, *, show_grid: bool = False) -> Any:
-    """Render the full 2.5D natural world onto a pygame Surface (works headless too)."""
     import pygame
 
     world_w = world.width * TILE_SIZE
@@ -335,7 +332,6 @@ def _draw_crops_and_structures(
     zoom: float,
     now_ms: int,
 ) -> None:
-    """Render planted crop plots, shelters, and glowing campfires on top of the terrain."""
     import pygame
 
     sw, sh = screen.get_size()
@@ -411,7 +407,6 @@ def _draw_crops_and_structures(
 
 
 def _draw_atmosphere_overlay(screen: Any, env: dict[str, Any], now_ms: int) -> None:
-    """Subtle day/night tint and weather precipitation overlay."""
     import pygame
 
     sw, sh = screen.get_size()
@@ -451,7 +446,6 @@ def _draw_atmosphere_overlay(screen: Any, env: dict[str, Any], now_ms: int) -> N
 
 
 def _blit_viewport(screen: Any, world_surf: Any, cam_x: float, cam_y: float, zoom: float) -> None:
-    """Viewport-cropped blit: scales only visible pixels for smooth 60 FPS on large maps."""
     import pygame
 
     sw, sh = screen.get_size()
@@ -499,7 +493,6 @@ def _draw_minimap(
     structures: list[dict[str, Any]] | None = None,
     focused_id: str | None = None,
 ) -> Any:
-    """Draw top-right minimap with camera viewport box, structures, and all agents."""
     import pygame
 
     mw, mh = mini_surf.get_size()
@@ -672,7 +665,6 @@ def _draw_agent_strip(
     focused_id: str,
     active_thinking_id: str | None = None,
 ) -> dict[str, Any]:
-    """Draw compact clickable status chips for all agents along top-left below main bar."""
     import pygame
 
     rects: dict[str, Any] = {}
@@ -700,7 +692,6 @@ def _draw_agent_strip(
 
 
 def _create_window() -> Any:
-    """Create a resizable pygame window sized to fit the host display without OS-resize warnings."""
     import pygame
 
     info = pygame.display.Info()
@@ -714,7 +705,6 @@ def _draw_event_feed(
     font: Any,
     feed: list[tuple[tuple[int, int, int], str]],
 ) -> None:
-    """Draw compact bottom-left live feed of speech, trades, builds, and notable events."""
     import pygame
 
     if not feed:
@@ -797,7 +787,6 @@ def _draw_agent_panel(
 
 
 def launch_window(config: WorldConfig | None = None) -> None:
-    """Open the native 2.5D desktop window directly backed by the Python world engine."""
     import pygame
 
     cfg = config or WorldConfig()
@@ -960,7 +949,6 @@ def launch_live_run_window(
     max_actions: int = 0,
     log_path: Path,
 ) -> None:
-    """Run live Gemini agents round-robin continuously until all die or stop, with live model & focus switching."""
     import pygame
 
     if isinstance(policies, GeminiPolicy):
@@ -1092,7 +1080,7 @@ def launch_live_run_window(
                     cancel_check=lambda: active_gen != my_gen or stop_event.is_set(),
                     interrupt_event=my_interrupt,
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 if active_gen == my_gen and not stop_event.is_set():
                     updates.put({"type": "error", "gen": my_gen, "aid": aid, "error": str(exc)})
                 return
@@ -1440,7 +1428,6 @@ def launch_live_run_window(
 
 
 def launch_replay_window(log_path: Path) -> None:
-    """Replay a recorded real JSONL trajectory (single- or multi-agent) in the native 2.5D window."""
     import pygame
 
     header, events = load_trajectory(log_path)

@@ -1,5 +1,3 @@
-"""Command-line interface for city_eval."""
-
 from __future__ import annotations
 
 import argparse
@@ -10,82 +8,44 @@ from pathlib import Path
 from city_eval.sim.agent import DEFAULT_GOAL, AgentState, SimulationEngine, find_spawn_positions
 from city_eval.sim.gemini_policy import AVAILABLE_MODELS, DEFAULT_MODEL, GeminiPolicy
 from city_eval.sim.logger import TrajectoryLogger
-from city_eval.viewer.window import launch_live_run_window, launch_replay_window, launch_window
 from city_eval.world.generator import generate_world
 from city_eval.world.types import WorldConfig
+from viewer.window import launch_live_run_window, launch_replay_window, launch_window
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="city-eval",
-        description="Deterministic 2.5D natural world environment for multi-agent AI observation.",
-    )
+    parser = argparse.ArgumentParser(prog="city-eval")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    view_cmd = subparsers.add_parser("view", help="Open the native 2.5D desktop window.")
-    view_cmd.add_argument("--seed", type=int, default=42, help="Deterministic world seed.")
-    view_cmd.add_argument("--width", type=int, default=256, help="World width in tiles.")
-    view_cmd.add_argument("--height", type=int, default=192, help="World height in tiles.")
+    view_cmd = subparsers.add_parser("view")
+    view_cmd.add_argument("--seed", type=int, default=42)
+    view_cmd.add_argument("--width", type=int, default=256)
+    view_cmd.add_argument("--height", type=int, default=192)
 
-    run_cmd = subparsers.add_parser("run", help="Run live Gemini agents in the 2.5D world (clean drop, zero goal).")
-    run_cmd.add_argument("--seed", type=int, default=42, help="Deterministic world seed.")
-    run_cmd.add_argument("--width", type=int, default=256, help="World width in tiles.")
-    run_cmd.add_argument("--height", type=int, default=192, help="World height in tiles.")
-    run_cmd.add_argument("--agents", type=int, default=4, help="Number of agents to spawn (default: 4).")
-    run_cmd.add_argument(
-        "--min-interval",
-        type=float,
-        default=2.0,
-        help="Minimum seconds between API calls across all agents to avoid 429 rate limits (default: 2.0).",
-    )
-    run_cmd.add_argument(
-        "--temperature",
-        type=float,
-        default=0.7,
-        help="Sampling temperature for agent diversity (default: 0.7).",
-    )
-    run_cmd.add_argument(
-        "--thinking",
-        type=str,
-        default="LOW",
-        help="Gemini thinking level: LOW, MEDIUM, HIGH, or OFF (default: LOW).",
-    )
-    run_cmd.add_argument(
-        "--goal",
-        type=str,
-        default=DEFAULT_GOAL,
-        help="Agent goal string (pass empty string '' for zero-goal mode).",
-    )
-    run_cmd.add_argument(
-        "--max-actions",
-        type=int,
-        default=0,
-        help="Optional safety cap on total actions across all agents (0 = run continuously until all die or stop).",
-    )
-    run_cmd.add_argument(
-        "--model",
-        type=str,
-        default=DEFAULT_MODEL,
-        help=f"Gemini model name (presets: {', '.join(AVAILABLE_MODELS)}).",
-    )
-    run_cmd.add_argument("--headless", action="store_true", help="Run headless in terminal (no window).")
-    run_cmd.add_argument("--out", type=Path, default=None, help="Output JSONL trajectory log path.")
+    run_cmd = subparsers.add_parser("run")
+    run_cmd.add_argument("--seed", type=int, default=42)
+    run_cmd.add_argument("--width", type=int, default=256)
+    run_cmd.add_argument("--height", type=int, default=192)
+    run_cmd.add_argument("--agents", type=int, default=4)
+    run_cmd.add_argument("--min-interval", type=float, default=2.0)
+    run_cmd.add_argument("--temperature", type=float, default=0.7)
+    run_cmd.add_argument("--thinking", type=str, default="LOW")
+    run_cmd.add_argument("--goal", type=str, default=DEFAULT_GOAL)
+    run_cmd.add_argument("--max-actions", type=int, default=0)
+    run_cmd.add_argument("--model", type=str, default=DEFAULT_MODEL)
+    run_cmd.add_argument("--headless", action="store_true")
+    run_cmd.add_argument("--out", type=Path, default=None)
 
-    subparsers.add_parser("models", help="List available Gemini model presets.")
+    subparsers.add_parser("models")
 
-    replay_cmd = subparsers.add_parser("replay", help="Replay a recorded JSONL trajectory in 2.5D.")
-    replay_cmd.add_argument("--log", type=Path, required=True, help="Path to recorded JSONL trajectory.")
+    replay_cmd = subparsers.add_parser("replay")
+    replay_cmd.add_argument("--log", type=Path, required=True)
 
-    export_cmd = subparsers.add_parser("export", help="Export a deterministic world snapshot to JSON.")
-    export_cmd.add_argument("--seed", type=int, default=42, help="Deterministic world seed.")
-    export_cmd.add_argument("--width", type=int, default=256, help="World width in tiles.")
-    export_cmd.add_argument("--height", type=int, default=192, help="World height in tiles.")
-    export_cmd.add_argument(
-        "--out",
-        type=Path,
-        default=Path("world_snapshot.json"),
-        help="Destination JSON file path.",
-    )
+    export_cmd = subparsers.add_parser("export")
+    export_cmd.add_argument("--seed", type=int, default=42)
+    export_cmd.add_argument("--width", type=int, default=256)
+    export_cmd.add_argument("--height", type=int, default=192)
+    export_cmd.add_argument("--out", type=Path, default=Path("world_snapshot.json"))
     return parser
 
 
@@ -95,8 +55,7 @@ def _default_log_path(seed: int) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    args = build_parser().parse_args(argv)
 
     if args.command == "view":
         launch_window(WorldConfig(width=args.width, height=args.height, seed=args.seed))
@@ -115,17 +74,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run":
         cfg = WorldConfig(width=args.width, height=args.height, seed=args.seed)
         world = generate_world(cfg)
-        agent_count = max(1, args.agents)
-        spawns = find_spawn_positions(world, count=agent_count)
+        spawns = find_spawn_positions(world, count=max(1, args.agents))
         agents = [
-            AgentState(
-                agent_id=f"agent_{idx + 1}",
-                name=f"Agent-{idx + 1}",
-                x=sx,
-                y=sy,
-                goal=args.goal,
-            )
-            for idx, (sx, sy) in enumerate(spawns)
+            AgentState(agent_id=f"agent_{i + 1}", name=f"Agent-{i + 1}", x=sx, y=sy, goal=args.goal)
+            for i, (sx, sy) in enumerate(spawns)
         ]
         engine = SimulationEngine(world, agents)
         think_lvl = None if args.thinking.strip().upper() in ("OFF", "NONE", "") else args.thinking.strip().upper()
@@ -180,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
             except KeyboardInterrupt:
                 print("\nStopped by user.")
-        print(f"Saved real trajectory log to {log_path}")
+        print(f"Saved trajectory log to {log_path}")
         return 0
 
     if args.command == "export":
@@ -188,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
         world = generate_world(cfg)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(world.to_dict(), indent=2), encoding="utf-8")
-        print(f"Exported deterministic world (seed={cfg.seed}, {cfg.width}x{cfg.height}) to {args.out}")
+        print(f"Exported world (seed={cfg.seed}, {cfg.width}x{cfg.height}) to {args.out}")
         return 0
 
     return 1
