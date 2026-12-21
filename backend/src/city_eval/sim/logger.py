@@ -43,9 +43,13 @@ def _open_text_write(path: Path) -> IO[str]:
 class TrajectoryLogger:
     """Lazy, compact JSONL trajectory logger with provenance and run footer."""
 
-    def __init__(self, path: Path, *, include_full_world: bool = False) -> None:
+    def __init__(self, path: Path, *, include_full_world: bool = False, rotate_every: int = 0) -> None:
         self.path = path
+        self.base_path = path
         self.include_full_world = include_full_world
+        self.rotate_every = max(0, int(rotate_every))
+        self._chunk_idx = 0
+        self._chunk_events = 0
         self._fp: IO[str] | None = None
         self._header: dict[str, Any] | None = None
         self._header_written = False
@@ -56,6 +60,18 @@ class TrajectoryLogger:
         self._cost_usd = 0.0
         self._start_mono = time.monotonic()
         self._status = "completed"
+
+    def _current_chunk_path(self) -> Path:
+        if self.rotate_every <= 0:
+            return self.base_path
+        stem = self.base_path.name
+        if stem.endswith(".jsonl.gz"):
+            prefix, ext = stem[:-9], ".jsonl.gz"
+        elif stem.endswith(".jsonl"):
+            prefix, ext = stem[:-6], ".jsonl"
+        else:
+            prefix, ext = stem, ".jsonl"
+        return self.base_path.with_name(f"{prefix}_part{self._chunk_idx + 1:03d}{ext}")
 
     @property
     def events_written(self) -> int:
@@ -105,6 +121,7 @@ class TrajectoryLogger:
 
     def _ensure_open_and_header(self) -> IO[str]:
         if self._fp is None:
+            self.path = self._current_chunk_path()
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self._fp = _open_text_write(self.path)
         if not self._header_written and self._header is not None:
@@ -118,8 +135,14 @@ class TrajectoryLogger:
         decision: PolicyDecision,
         step_result: StepResult,
     ) -> None:
+        if self.rotate_every > 0 and self._chunk_events >= self.rotate_every and self._fp is not None:
+            self._close_chunk("rotated")
+            self._chunk_idx += 1
+            self._chunk_events = 0
+            self._header_written = False
         self._ensure_open_and_header()
         self._events_written += 1
+        self._chunk_events += 1
         self._prompt_tokens += int(decision.prompt_tokens or 0)
         self._output_tokens += int(decision.output_tokens or 0)
         self._thoughts_tokens += int(decision.thoughts_tokens or 0)
@@ -144,7 +167,7 @@ class TrajectoryLogger:
         self._fp.write(json.dumps(payload, separators=(",", ":")) + "\n")
         self._fp.flush()
 
-    def close(self) -> None:
+    def _close_chunk(self, status: str) -> None:
         if self._fp is None:
             return
         try:
@@ -152,7 +175,9 @@ class TrajectoryLogger:
                 {
                     "type": "run_footer",
                     "ended_at_utc": datetime.now(timezone.utc).isoformat(),
-                    "status": self._status,
+                    "status": status,
+                    "chunk_index": self._chunk_idx + 1,
+                    "chunk_events": self._chunk_events,
                     "total_events": self._events_written,
                     "total_prompt_tokens": self._prompt_tokens,
                     "total_output_tokens": self._output_tokens,
@@ -164,6 +189,9 @@ class TrajectoryLogger:
         finally:
             self._fp.close()
             self._fp = None
+
+    def close(self) -> None:
+        self._close_chunk(self._status)
 
     def __enter__(self) -> TrajectoryLogger:
         return self

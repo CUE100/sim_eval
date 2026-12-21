@@ -6,6 +6,8 @@ from enum import StrEnum
 from typing import Any
 
 from city_eval.world.climate import (
+    DAYS_PER_SEASON,
+    SECONDS_PER_DAY,
     SECONDS_PER_HOUR,
     EnvironmentSnapshot,
     Season,
@@ -168,6 +170,9 @@ class AgentState:
         "recently_heard",
         "item_durability",
         "torch_burn_s",
+        "generation",
+        "born_at_s",
+        "age_days",
     )
 
     def __init__(
@@ -194,6 +199,9 @@ class AgentState:
         last_action: str = "",
         memory: str = "",
         recently_heard: bool = False,
+        generation: int = 1,
+        born_at_s: float = 0.0,
+        age_days: float = 0.0,
     ) -> None:
         self.agent_id = agent_id
         self.name = name
@@ -234,6 +242,9 @@ class AgentState:
         self.last_action = last_action
         self.memory = memory
         self.recently_heard = recently_heard
+        self.generation = int(generation)
+        self.born_at_s = float(born_at_s)
+        self.age_days = float(age_days)
 
     def get_item(self, name: str) -> int:
         return self.inventory.get(name, 0)
@@ -331,6 +342,9 @@ class AgentState:
             payload["torch_hours_left"] = round(self.torch_burn_s / SECONDS_PER_HOUR, 2)
         if self.goal:
             payload["goal"] = self.goal
+        if self.generation > 1 or self.age_days > 0.0:
+            payload["generation"] = self.generation
+            payload["age_days"] = round(self.age_days, 2)
         return payload
 
 
@@ -528,6 +542,11 @@ class SimulationEngine:
         include_legend: bool = True,
         allow_say: bool = True,
         compact_obs: bool = True,
+        days_per_season: int = DAYS_PER_SEASON,
+        season_offset: int = 0,
+        enable_regrowth: bool = True,
+        max_lifespan_days: float = 0.0,
+        respawn_on_death: bool = False,
     ) -> None:
         self.world = world
         self.registry: WorldRegistry = registry or load_registry()
@@ -537,6 +556,16 @@ class SimulationEngine:
         self.agents: dict[str, AgentState] = {a.agent_id: a for a in agent_list}
         self.agent_order: list[str] = [a.agent_id for a in agent_list]
         self.start_time_s = world.world_time_s
+        self.days_per_season = max(1, int(days_per_season))
+        self.season_offset = int(season_offset)
+        self.enable_regrowth = bool(enable_regrowth)
+        self.max_lifespan_days = max(0.0, float(max_lifespan_days))
+        self.respawn_on_death = bool(respawn_on_death)
+        self.generation_counter: int = max(a.generation for a in agent_list)
+        self.spawn_positions: dict[str, tuple[int, int]] = {a.agent_id: (a.x, a.y) for a in agent_list}
+        for a in agent_list:
+            if a.born_at_s == 0.0:
+                a.born_at_s = world.world_time_s
 
         # Interpretability ablation toggles
         self.include_possible_actions = include_possible_actions
@@ -569,6 +598,36 @@ class SimulationEngine:
 
     def any_alive(self) -> bool:
         return any(a.alive for a in self.agents.values())
+
+    def maybe_respawn_dead_agents(self) -> list[str]:
+        """Replace deceased agents with empty-handed next-generation newcomers when enabled."""
+        if not self.respawn_on_death:
+            return []
+        respawned: list[str] = []
+        for aid in self.agent_order:
+            old = self.agents[aid]
+            if old.alive:
+                continue
+            sx, sy = self.spawn_positions.get(aid, (self.world.width // 2, self.world.height // 2))
+            self.generation_counter += 1
+            new_gen = old.generation + 1
+            fresh = AgentState(
+                agent_id=aid,
+                name=old.name,
+                x=sx,
+                y=sy,
+                goal=old.goal,
+                generation=new_gen,
+                born_at_s=self.world.world_time_s,
+                age_days=0.0,
+            )
+            self.agents[aid] = fresh
+            self.visited_tiles[aid] = {(sx, sy)}
+            self.metrics[aid] = EvalMetrics()
+            respawned.append(aid)
+        if respawned:
+            self._sync_world_agents()
+        return respawned
 
     def get_agent(self, agent_id: str | None = None) -> AgentState:
         return self.agent if agent_id is None else self.agents[agent_id]
@@ -675,6 +734,8 @@ class SimulationEngine:
             self.world.config.seed,
             tile_elevation=tile.elevation,
             base_vision=ag.base_vision_radius,
+            days_per_season=self.days_per_season,
+            season_offset=self.season_offset,
         )
         temp_c = base_env.temperature_c
         vis = base_env.vision_radius
@@ -846,11 +907,13 @@ class SimulationEngine:
             return regrown
         self._last_regrowth_hour = current_hour
 
-        if env.season is Season.WINTER or not self.depleted_bushes:
+        if not self.enable_regrowth or env.season is Season.WINTER or (not self.depleted_bushes and not self.depleted_resources and not self.resource_remaining):
             return regrown
 
         base_prob = 0.22 if env.weather in (WeatherType.RAIN, WeatherType.STORM) else 0.12
+        is_wet = env.weather in (WeatherType.RAIN, WeatherType.STORM)
         for _ in range(hours_passed):
+            # Berry bush regrowth (still respects cluster extinction when neighbors == 0!).
             for bx, by in sorted(self.depleted_bushes):
                 neighbors = self._living_bushes_near(bx, by, radius=4)
                 if neighbors <= 0:
@@ -858,6 +921,25 @@ class SimulationEngine:
                 if self._rng.random() < min(0.65, base_prob * min(3, neighbors)):
                     self.depleted_bushes.remove((bx, by))
                     regrown.append((bx, by))
+            # Slow ecological renewal for trees, wildflowers, bushes (NOT boulders/rocks — keep stone finite!).
+            for pos in sorted(self.depleted_resources):
+                t = self.world.tile_at(pos[0], pos[1])
+                if t.feature in (FeatureType.OAK_TREE, FeatureType.PINE_TREE):
+                    if self._rng.random() < (0.04 if is_wet else 0.02):
+                        self.depleted_resources.discard(pos)
+                        self.resource_remaining.pop(pos, None)
+                elif t.feature in (FeatureType.BUSH, FeatureType.WILDFLOWERS):
+                    if self._rng.random() < (0.12 if is_wet else 0.06):
+                        self.depleted_resources.discard(pos)
+                        self.resource_remaining.pop(pos, None)
+            # Shore clay replenishment after rain/storms.
+            if is_wet:
+                for pos, rem in list(self.resource_remaining.items()):
+                    if rem <= 0 and pos not in self.depleted_resources:
+                        t = self.world.tile_at(pos[0], pos[1])
+                        if t.terrain is TerrainType.SHORE and t.feature is FeatureType.NONE:
+                            if self._rng.random() < 0.18:
+                                del self.resource_remaining[pos]
         return regrown
 
     def _exposure_rates(self, ag: AgentState, env: EnvironmentSnapshot) -> tuple[float, float]:
@@ -1318,6 +1400,16 @@ class SimulationEngine:
                     om.torches_burned_out += 1
                     if o.get_item("torch") > 0:
                         o.torch_burn_s = float(self.registry.item_prop("torch", "duration_s", 14400.0))
+            # Tick aging / old-age mortality when enabled.
+            o.age_days = max(0.0, (self.world.world_time_s - o.born_at_s) / SECONDS_PER_DAY)
+            if self.max_lifespan_days > 0.0 and o.age_days >= self.max_lifespan_days:
+                o.health = 0.0
+                o.alive = False
+                om.cause_of_death = "old_age"
+                om.world_time_survived_s = self.world.world_time_s - o.born_at_s
+                if oid != acting_id:
+                    passive_deaths.append({"agent_id": oid, "name": o.name, "cause": "old_age"})
+                continue
             was_alive = o.alive
             if oid == acting_id:
                 self._apply_metabolism_and_climate(

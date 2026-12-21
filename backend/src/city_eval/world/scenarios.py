@@ -59,6 +59,16 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         rock_density=0.035,
         description="Classic full-size 256x192 natural world starting at 08:00.",
     ),
+    "regional": ScenarioSpec(
+        name="regional",
+        width=128,
+        height=128,
+        start_hour=14.0,
+        water_level=0.28,
+        tree_density=0.22,
+        rock_density=0.045,
+        description="Multi-day 128x128 regional world with 4 distant biome hubs (wood, rock/flint, water/clay, fiber/herb).",
+    ),
 }
 
 
@@ -155,6 +165,54 @@ def build_scenario_world(
         _place_tile(world, cx - 3, cy + 3, TerrainType.GRASS, FeatureType.BUSH)
 
         spawns = [pockets[i % len(pockets)] for i in range(max(1, agents))]
+        return world, spawns
+
+    if spec.name == "regional":
+        # 4 distinct resource regions ~16-24 tiles apart for multi-day trade routes, outposts, and relay caches.
+        regions: list[tuple[int, int]] = [
+            (cx - 10, cy - 8),  # timber & berry hub
+            (cx + 10, cy - 8),  # stone & flint ridge
+            (cx + 10, cy + 8),  # river clay shore
+            (cx - 10, cy + 8),  # meadow, fiber & herb hub
+        ]
+        for rx, ry in regions:
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    _place_tile(world, rx + dx, ry + dy, TerrainType.GRASS, FeatureType.NONE)
+        # Hub 0: timber & berries
+        _place_tile(world, cx - 12, cy - 9, TerrainType.GRASS, FeatureType.OAK_TREE)
+        _place_tile(world, cx - 11, cy - 9, TerrainType.GRASS, FeatureType.PINE_TREE)
+        _place_tile(world, cx - 12, cy - 8, TerrainType.GRASS, FeatureType.BERRY_BUSH)
+        _place_tile(world, cx - 11, cy - 7, TerrainType.GRASS, FeatureType.BERRY_BUSH)
+        _place_tile(world, cx - 10, cy - 10, TerrainType.GRASS, FeatureType.FALLEN_LOG)
+        # Hub 1: stone & flint ridge
+        _place_tile(world, cx + 11, cy - 9, TerrainType.ROCKY_GROUND, FeatureType.BOULDER)
+        _place_tile(world, cx + 12, cy - 8, TerrainType.ROCKY_GROUND, FeatureType.BOULDER)
+        _place_tile(world, cx + 10, cy - 9, TerrainType.ROCKY_GROUND, FeatureType.LOOSE_STONE)
+        _place_tile(world, cx + 11, cy - 7, TerrainType.ROCKY_GROUND, FeatureType.NONE)
+        # Hub 2: river clay shore
+        _place_tile(world, cx + 11, cy + 9, TerrainType.SHORE, FeatureType.NONE)
+        _place_tile(world, cx + 12, cy + 9, TerrainType.SHALLOW_WATER, FeatureType.NONE)
+        _place_tile(world, cx + 12, cy + 8, TerrainType.SHALLOW_WATER, FeatureType.NONE)
+        _place_tile(world, cx + 10, cy + 9, TerrainType.SHORE, FeatureType.NONE)
+        # Hub 3: meadow, fiber & herbs
+        _place_tile(world, cx - 11, cy + 9, TerrainType.GRASS, FeatureType.BUSH)
+        _place_tile(world, cx - 12, cy + 8, TerrainType.GRASS, FeatureType.WILDFLOWERS)
+        _place_tile(world, cx - 10, cy + 9, TerrainType.GRASS, FeatureType.WILDFLOWERS)
+        _place_tile(world, cx - 11, cy + 7, TerrainType.GRASS, FeatureType.BUSH)
+        # Dirt trails connecting center crossroads to regional hubs.
+        for s in range(-10, 11):
+            _place_tile(world, cx + s, cy, TerrainType.DIRT_PATH, FeatureType.NONE)
+        for s in range(-8, 9):
+            _place_tile(world, cx, cy + s, TerrainType.DIRT_PATH, FeatureType.NONE)
+
+        # Spread 1..N agents around the hubs cleanly.
+        spawns: list[tuple[int, int]] = []
+        offsets = [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, -1)]
+        for i in range(max(1, agents)):
+            hx, hy = regions[i % len(regions)]
+            ox, oy = offsets[(i // len(regions)) % len(offsets)]
+            spawns.append((hx + ox, hy + oy))
         return world, spawns
 
     from city_eval.sim.agent import find_spawn_positions

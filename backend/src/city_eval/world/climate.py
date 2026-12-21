@@ -130,6 +130,8 @@ def compute_environment(
     *,
     tile_elevation: float = 0.5,
     base_vision: int = 7,
+    days_per_season: int = DAYS_PER_SEASON,
+    season_offset: int = 0,
 ) -> EnvironmentSnapshot:
     total_days = int(world_time_s // SECONDS_PER_DAY)
     day = total_days + 1
@@ -147,7 +149,8 @@ def compute_environment(
     else:
         tod = TimeOfDay.NIGHT
 
-    season = _SEASONS_ORDER[(total_days // DAYS_PER_SEASON) % len(_SEASONS_ORDER)]
+    dps = max(1, int(days_per_season))
+    season = _SEASONS_ORDER[((total_days // dps) + int(season_offset)) % len(_SEASONS_ORDER)]
 
     roll = _det_hash(seed + 9973, int(world_time_s // WEATHER_WINDOW_S))
     weather = WeatherType.CLEAR

@@ -16,6 +16,7 @@ from city_eval.world.types import FeatureType, TerrainType, Tile, WorldConfig, W
 
 TILE_SIZE = 32
 PAD_TOP = 28
+MAX_TRAIL_POINTS = 250
 
 _GLOW_CACHE: dict[tuple[int, int, int, int, int], Any] = {}
 _TINT_CACHE: dict[tuple[int, int, tuple[int, int, int, int]], Any] = {}
@@ -565,6 +566,129 @@ def reconstruct_replay_state(
         "depleted_resources": needed_depleted_resources,
         "world_time_s": world_time_s,
     }
+
+
+class ReplayCache:
+    """Keyframe cache so multi-day replays scrub and play in O(step) instead of O(N) per frame."""
+
+    def __init__(
+        self,
+        world: WorldState,
+        init_agents: list[dict[str, Any]],
+        events: list[dict[str, Any]],
+        *,
+        model: str = "unknown",
+        keyframe_every: int = 100,
+        max_trail_points: int = MAX_TRAIL_POINTS,
+    ) -> None:
+        self.world = world
+        self.init_agents = init_agents
+        self.events = events
+        self.model = model
+        self.keyframe_every = max(10, int(keyframe_every))
+        self.max_trail_points = max(10, int(max_trail_points))
+        self._agent_order = [a["agent_id"] for a in init_agents]
+        self._frames: dict[int, dict[str, Any]] = {}
+        self._last_idx = -1
+        self._last_state: dict[str, Any] | None = None
+
+    def _clone(self, state: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "agents_state": {k: dict(v) for k, v in state["agents_state"].items()},
+            "envs_state": {k: dict(v) for k, v in state["envs_state"].items()},
+            "trails": {k: list(v) for k, v in state["trails"].items()},
+            "last_info": {k: dict(v) for k, v in state["last_info"].items()},
+            "crops": list(state["crops"]),
+            "structures": list(state["structures"]),
+            "ground_items": list(state["ground_items"]),
+            "depleted_bushes": set(state["depleted_bushes"]),
+            "depleted_resources": set(state["depleted_resources"]),
+            "world_time_s": state["world_time_s"],
+        }
+
+    def _advance_one(self, state: dict[str, Any], ev: dict[str, Any]) -> None:
+        res = ev.get("result") or {}
+        dec = ev.get("decision") or {}
+        aid = ev.get("agent_id") or res.get("agent_id") or self._agent_order[0]
+        state["world_time_s"] = float(res.get("world_time_s", ev.get("world_time_s", state["world_time_s"])))
+        if aid in state["agents_state"] and "agent_after" in res:
+            after = res["agent_after"]
+            state["agents_state"][aid] = after
+            tr = state["trails"][aid]
+            tr.append((after["x"], after["y"]))
+            if len(tr) > self.max_trail_points:
+                del tr[: len(tr) - self.max_trail_points]
+            state["last_info"][aid] = {
+                "action": dec.get("action", res.get("action", "")),
+                "outcome": res.get("outcome", ""),
+                "reasoning": dec.get("reasoning", ""),
+                "say": dec.get("say", res.get("say", "")),
+                "plan": dec.get("plan", ""),
+                "latency": dec.get("latency_ms"),
+                "model": dec.get("model", self.model),
+            }
+        for pd in res.get("passive_deaths") or []:
+            pid = pd.get("agent_id")
+            if pid in state["agents_state"]:
+                state["agents_state"][pid] = {**state["agents_state"][pid], "alive": False}
+                state["last_info"][pid] = {**state["last_info"][pid], "outcome": f"died_of_{pd.get('cause', 'unknown')}"}
+        state["crops"] = res.get("crops", state["crops"])
+        state["structures"] = res.get("structures", state["structures"])
+        state["ground_items"] = res.get("ground_items", state["ground_items"])
+        d = res.get("depleted_bush")
+        if d is not None:
+            state["depleted_bushes"].add((int(d[0]), int(d[1])))
+        for rg in res.get("regrown_bushes", []):
+            state["depleted_bushes"].discard((int(rg[0]), int(rg[1])))
+        for dr in res.get("depleted_resources", []):
+            state["depleted_resources"].add((int(dr[0]), int(dr[1])))
+
+    def _refresh_envs(self, state: dict[str, Any]) -> None:
+        wt = state["world_time_s"]
+        structs = state["structures"]
+        for aid in self._agent_order:
+            ag = state["agents_state"][aid]
+            ax, ay = int(ag["x"]), int(ag["y"])
+            elev = self.world.tile_at(ax, ay).elevation if self.world.in_bounds(ax, ay) else 0.5
+            base_env = compute_environment(wt, self.world.config.seed, tile_elevation=elev, base_vision=7)
+            temp_c = base_env.temperature_c
+            vis = base_env.vision_radius
+            near_fire = any(s.get("kind") == "campfire" and (s["x"] - ax) ** 2 + (s["y"] - ay) ** 2 <= 9 for s in structs)
+            near_shelter = any(
+                s.get("kind") == "shelter" and abs(s["x"] - ax) <= 1 and abs(s["y"] - ay) <= 1 for s in structs
+            )
+            if near_fire:
+                temp_c += 12.0
+                if base_env.time_of_day is TimeOfDay.NIGHT:
+                    vis = min(7, vis + 2)
+            if near_shelter:
+                temp_c += 4.0
+            state["envs_state"][aid] = {**base_env.to_dict(), "temperature_c": round(temp_c, 1), "vision_radius": vis}
+
+    def state_at(self, idx: int) -> dict[str, Any]:
+        target = max(0, min(len(self.events), int(idx)))
+        if target == self._last_idx and self._last_state is not None:
+            return self._last_state
+        if self._last_state is not None and 0 <= self._last_idx < target:
+            st = self._last_state
+            start = self._last_idx
+        else:
+            kf = (target // self.keyframe_every) * self.keyframe_every
+            if kf in self._frames:
+                st = self._clone(self._frames[kf])
+                start = kf
+            else:
+                st = reconstruct_replay_state(self.world, self.init_agents, self.events, 0, model=self.model)
+                self._frames[0] = self._clone(st)
+                start = 0
+        for i in range(start, target):
+            self._advance_one(st, self.events[i])
+            if (i + 1) % self.keyframe_every == 0 and (i + 1) not in self._frames:
+                self._frames[i + 1] = self._clone(st)
+        self._refresh_envs(st)
+        self._last_idx = target
+        self._last_state = st
+        return st
 
 
 def _draw_crops_and_structures(
@@ -1456,6 +1580,8 @@ def launch_live_run_window(
                         "latency": decision.latency_ms,
                     }
                     trails[aid].append((result.agent_after["x"], result.agent_after["y"]))
+                    if len(trails[aid]) > MAX_TRAIL_POINTS:
+                        del trails[aid][: len(trails[aid]) - MAX_TRAIL_POINTS]
                     a_col = _agent_color(agent_order.index(aid))
                     a_name = result.agent_after["name"]
                     if decision.say:
@@ -1803,6 +1929,7 @@ def launch_replay_window(log_path: Path) -> None:
     playing = True
     last_step_ms = pygame.time.get_ticks()
     step_interval_ms = 650
+    replay_cache = ReplayCache(world, init_agents, events, model=model)
 
     running = True
     while running:
@@ -1872,7 +1999,7 @@ def launch_replay_window(log_path: Path) -> None:
             idx += 1
             last_step_ms = now
 
-        state = reconstruct_replay_state(world, init_agents, events, idx, model=model)
+        state = replay_cache.state_at(idx)
         agents_state = state["agents_state"]
         envs_state = state["envs_state"]
         trails = state["trails"]

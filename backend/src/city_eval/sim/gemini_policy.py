@@ -268,6 +268,9 @@ class GeminiPolicy:
         allow_say: bool = True,
         log_prompts: bool = False,
         cognition: AgentMemory | None = None,
+        fallback_models: tuple[str, ...] | list[str] = (),
+        quota_sleep_s: float = 0.0,
+        max_rpd: int = 0,
     ) -> None:
         self.model = model
         self.api_key = api_key or load_api_key()
@@ -281,6 +284,11 @@ class GeminiPolicy:
         self.allow_say = allow_say
         self.log_prompts = log_prompts
         self.cognition = cognition
+        self.fallback_models: tuple[str, ...] = tuple(m for m in fallback_models if m and m != model)
+        self.quota_sleep_s = max(0.0, float(quota_sleep_s))
+        self.max_rpd = max(0, int(max_rpd))
+        self._rpd_day: int = 0
+        self._rpd_count: int = 0
         self.system_prompt = build_world_reference(
             include_possible_actions=include_possible_actions,
             allow_say=allow_say,
@@ -547,6 +555,16 @@ class GeminiPolicy:
         interrupt_event: Any | None = None,
     ) -> PolicyDecision:
         self._pace_request(interrupt_event, cancel_check)
+        if self.max_rpd > 0:
+            cur_day = int(time.time() // 86400)
+            if cur_day != self._rpd_day:
+                self._rpd_day = cur_day
+                self._rpd_count = 0
+            if self._rpd_count >= self.max_rpd:
+                if self.quota_sleep_s > 0.0:
+                    self._wait_retry(min(self.quota_sleep_s, 3600.0), interrupt_event, cancel_check)
+                else:
+                    raise RuntimeError(f"Reached local max_rpd={self.max_rpd} guard.")
         if self.cognition is not None:
             self.cognition.observe(observation)
         t0 = time.perf_counter()
@@ -556,11 +574,15 @@ class GeminiPolicy:
         max_attempts = 5
         include_thinking = bool(self.thinking_level)
         thinking_downgraded = False
-        model_name = model_override or self.model
+        primary = model_override or self.model
+        model_candidates = [primary, *[m for m in self.fallback_models if m != primary]]
+        cand_idx = 0
+        model_name = model_candidates[0]
         body: dict[str, Any] = {}
         prompt_hash = ""
 
-        for attempt in range(max_attempts):
+        attempt = 0
+        while attempt < max_attempts:
             if cancel_check is not None and cancel_check():
                 raise RuntimeError("Request superseded by model switch.")
             if on_attempt is not None:
@@ -572,6 +594,8 @@ class GeminiPolicy:
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout_s, context=ssl_ctx) as resp:
                     raw_payload = json.loads(resp.read().decode("utf-8"))
+                self._rpd_count += 1
+                self.model = model_name
                 break
             except urllib.error.HTTPError as exc:
                 raw_err = exc.read().decode("utf-8", errors="replace")
@@ -594,6 +618,23 @@ class GeminiPolicy:
                     or ("exceeded your current quota" in low_msg and "retry in" in low_msg)
                 )
                 if is_daily_quota:
+                    if cand_idx + 1 < len(model_candidates):
+                        cand_idx += 1
+                        model_name = model_candidates[cand_idx]
+                        include_thinking = bool(self.thinking_level)
+                        attempt = 0
+                        if on_retry is not None:
+                            on_retry(1, max_attempts, f"FALLBACK->{model_name}", 1.0)
+                        self._wait_retry(1.0, interrupt_event, cancel_check)
+                        continue
+                    if self.quota_sleep_s > 0.0:
+                        if on_retry is not None:
+                            on_retry(attempt + 1, max_attempts, "QUOTA_SLEEP", self.quota_sleep_s)
+                        self._wait_retry(self.quota_sleep_s, interrupt_event, cancel_check)
+                        cand_idx = 0
+                        model_name = model_candidates[0]
+                        attempt = 0
+                        continue
                     raise RuntimeError(
                         f"Gemini API daily quota exhausted for {model_name} (switch model with [M] or --model): {msg}"
                     ) from exc
@@ -604,6 +645,7 @@ class GeminiPolicy:
                     if on_retry is not None:
                         on_retry(attempt + 1, max_attempts, f"HTTP {exc.code}", delay)
                     self._wait_retry(delay, interrupt_event, cancel_check)
+                    attempt += 1
                     continue
                 raise last_err from exc
             except TimeoutError as exc:
@@ -613,11 +655,22 @@ class GeminiPolicy:
                     if on_retry is not None:
                         on_retry(attempt + 1, max_attempts, "TIMEOUT", delay)
                     self._wait_retry(delay, interrupt_event, cancel_check)
+                    attempt += 1
                     continue
                 raise last_err from exc
             except urllib.error.URLError as exc:
                 elapsed = (time.perf_counter() - t0) * 1000.0
-                raise RuntimeError(f"Gemini API network error ({model_name}) after {elapsed:.0f}ms: {exc.reason}") from exc
+                last_err = RuntimeError(
+                    f"Gemini API network error ({model_name}) after {elapsed:.0f}ms: {exc.reason}"
+                )
+                if attempt < max_attempts - 1:
+                    delay = min(20.0, 2.5 * (2**attempt)) * self._rng.uniform(0.85, 1.15)
+                    if on_retry is not None:
+                        on_retry(attempt + 1, max_attempts, "NET_ERR", delay)
+                    self._wait_retry(delay, interrupt_event, cancel_check)
+                    attempt += 1
+                    continue
+                raise last_err from exc
 
         if raw_payload is None:
             raise last_err or RuntimeError("Gemini API returned no payload.")

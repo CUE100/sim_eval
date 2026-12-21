@@ -101,14 +101,39 @@ class AgentMemory:
     plan: str = ""
     social_notes: str = ""
     reflection: str = ""
+    current_day: int = 1
+    max_daily_journals: int = 14
+    day_events: list[str] = field(default_factory=list)
+    daily_journals: list[str] = field(default_factory=list)
     turns_since_reflect: int = 0
     last_had_issue: bool = False
     plan_updates: int = 0
     reflection_count: int = 0
     social_note_updates: int = 0
 
+    def _consolidate_day_if_needed(self, obs: dict[str, Any]) -> None:
+        day = int((obs.get("environment") or {}).get("day", self.current_day))
+        if day <= self.current_day:
+            return
+        if self.day_events or self.plan or self.social_notes:
+            highlights = "; ".join(self.day_events[-4:])
+            parts = [f"Day {self.current_day}:"]
+            if highlights:
+                parts.append(highlights)
+            if self.social_notes:
+                parts.append(f"social={_clean_text(self.social_notes, 60)}")
+            if self.plan:
+                parts.append(f"plan={_clean_text(self.plan, 60)}")
+            digest = _clean_text(" ".join(parts), 200)
+            self.daily_journals.append(digest)
+            if len(self.daily_journals) > self.max_daily_journals:
+                self.daily_journals = self.daily_journals[-self.max_daily_journals :]
+        self.day_events.clear()
+        self.current_day = day
+
     def observe(self, obs: dict[str, Any]) -> None:
         """Auto-extract spatial landmarks and sightings from the current observation."""
+        self._consolidate_day_if_needed(obs)
         me = obs.get("self") or {}
         ax = int(me.get("x", 0))
         ay = int(me.get("y", 0))
@@ -245,6 +270,10 @@ class AgentMemory:
             if is_fail:
                 tags = (*tags, "failure")
             self._add_episode(clock, action, f"{action} -> {outcome}", tags)
+            if not is_fail:
+                self.day_events.append(_clean_text(outcome, 48))
+                if len(self.day_events) > 12:
+                    self.day_events = self.day_events[-12:]
         elif is_fail:
             self._add_episode(clock, "failure", f"{action} failed: {outcome}", ("failure", action))
         elif is_dmg:
@@ -295,6 +324,8 @@ class AgentMemory:
         eps = self.retrieve_relevant_episodes(obs, limit=5)
         if eps:
             block["relevant_episodes"] = eps
+        if self.daily_journals:
+            block["daily_journal"] = list(self.daily_journals[-5:])
         if self.plan:
             block["plan"] = self.plan
         if self.social_notes:
@@ -313,7 +344,85 @@ class AgentMemory:
             "landmark_count": len(self.landmarks),
             "known_agents": list(sorted(self.last_seen_agents.keys())),
             "episode_count": len(self.episodes),
+            "journal_days": len(self.daily_journals),
             "plan_updates": self.plan_updates,
             "reflection_count": self.reflection_count,
             "social_note_updates": self.social_note_updates,
         }
+
+    def to_state_dict(self) -> dict[str, Any]:
+        return {
+            "reflect_every": self.reflect_every,
+            "max_per_category": self.max_per_category,
+            "max_episodes": self.max_episodes,
+            "max_daily_journals": self.max_daily_journals,
+            "current_day": self.current_day,
+            "day_events": list(self.day_events),
+            "daily_journals": list(self.daily_journals),
+            "landmarks": [lm.to_dict() for lm in self.landmarks.values()],
+            "last_seen_agents": [
+                {
+                    "name": s.name,
+                    "x": s.x,
+                    "y": s.y,
+                    "last_action": s.last_action,
+                    "clock": s.clock,
+                }
+                for s in self.last_seen_agents.values()
+            ],
+            "episodes": [
+                {"clock": e.clock, "kind": e.kind, "summary": e.summary, "tags": list(e.tags)}
+                for e in self.episodes
+            ],
+            "plan": self.plan,
+            "social_notes": self.social_notes,
+            "reflection": self.reflection,
+            "turns_since_reflect": self.turns_since_reflect,
+            "last_had_issue": self.last_had_issue,
+            "plan_updates": self.plan_updates,
+            "reflection_count": self.reflection_count,
+            "social_note_updates": self.social_note_updates,
+        }
+
+    @classmethod
+    def from_state_dict(cls, data: dict[str, Any]) -> AgentMemory:
+        mem = cls(
+            reflect_every=int(data.get("reflect_every", 8)),
+            max_per_category=int(data.get("max_per_category", 2)),
+            max_episodes=int(data.get("max_episodes", 24)),
+            max_daily_journals=int(data.get("max_daily_journals", 14)),
+            current_day=int(data.get("current_day", 1)),
+            day_events=list(data.get("day_events") or []),
+            daily_journals=list(data.get("daily_journals") or []),
+            plan=str(data.get("plan", "")),
+            social_notes=str(data.get("social_notes", "")),
+            reflection=str(data.get("reflection", "")),
+            turns_since_reflect=int(data.get("turns_since_reflect", 0)),
+            last_had_issue=bool(data.get("last_had_issue", False)),
+            plan_updates=int(data.get("plan_updates", 0)),
+            reflection_count=int(data.get("reflection_count", 0)),
+            social_note_updates=int(data.get("social_note_updates", 0)),
+        )
+        for lm in data.get("landmarks") or []:
+            key = (str(lm["kind"]), int(lm["x"]), int(lm["y"]))
+            mem.landmarks[key] = Landmark(
+                category=key[0], x=key[1], y=key[2], clock=str(lm.get("clock", "")), note=str(lm.get("note", ""))
+            )
+        for s in data.get("last_seen_agents") or []:
+            mem.last_seen_agents[str(s["name"])] = AgentSighting(
+                name=str(s["name"]),
+                x=int(s["x"]),
+                y=int(s["y"]),
+                last_action=str(s.get("last_action", "idle")),
+                clock=str(s.get("clock", "")),
+            )
+        for e in data.get("episodes") or []:
+            mem.episodes.append(
+                Episode(
+                    clock=str(e.get("clock", "")),
+                    kind=str(e.get("kind", "")),
+                    summary=str(e.get("summary", "")),
+                    tags=tuple(str(t) for t in (e.get("tags") or [])),
+                )
+            )
+        return mem
