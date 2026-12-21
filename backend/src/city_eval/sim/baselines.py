@@ -42,17 +42,20 @@ class RandomPolicy:
             action = str(choice.get("action", ActionType.REST.value))
             direction = str(choice.get("dir", ""))
             item = str(choice.get("item", ""))
+            structure = str(choice.get("structure", ""))
             target = str(choice.get("target", ""))
         else:
             valid = observation.get("valid_actions") or [a.value for a in ActionType]
             action = str(self._rng.choice(valid))
             direction = ""
             item = ""
+            structure = ""
             target = ""
         return PolicyDecision(
             model=self.model,
             action=action,
             dir=direction,
+            structure=structure,
             reasoning="random baseline selection",
             say="",
             memory="",
@@ -89,6 +92,7 @@ class GreedySurvivalPolicy:
             model=self.model,
             action=str(choice.get("action", ActionType.REST.value)),
             dir=str(choice.get("dir", "")),
+            structure=str(choice.get("structure", "")),
             reasoning=reason,
             say="",
             memory="",
@@ -115,12 +119,27 @@ class GreedySurvivalPolicy:
         energy = float(me.get("energy", 100.0))
         temp_c = float(env.get("temperature_c", 20.0))
 
+        health = float(me.get("health", 100.0))
+        if health < 70.0 and "use" in by_action:
+            heals = [u for u in by_action["use"] if u.get("item") in ("poultice", "roasted_berries")]
+            if heals:
+                return self._pick(heals, "heal injury", t0)
         if water < 75.0 and "drink" in by_action:
             return self._pick(by_action["drink"], "drink to restore water", t0)
+        if water < 75.0 and "use" in by_action:
+            pots = [u for u in by_action["use"] if u.get("item") == "filled_pot"]
+            if pots:
+                return self._pick(pots, "drink from clay pot", t0)
         if food < 75.0 and "eat" in by_action:
             return self._pick(by_action["eat"], "eat to restore food", t0)
+        if food < 75.0 and "use" in by_action:
+            foods = [u for u in by_action["use"] if u.get("item") in ("roasted_berries", "berries")]
+            if foods:
+                return self._pick(foods, "eat carried food", t0)
         if energy < 35.0 and "rest" in by_action:
             return self._pick(by_action["rest"], "rest to recover energy", t0)
+        if "craft" in by_action:
+            return self._pick(by_action["craft"], "craft available item", t0)
         if (temp_c <= 5.0 or env.get("time_of_day") == "night") and "build_fire" in by_action:
             return self._pick(by_action["build_fire"], "build fire for warmth/light", t0)
         if "build_shelter" in by_action:

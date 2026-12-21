@@ -1,0 +1,144 @@
+{
+  "wood": {
+    "weight": 1.0,
+    "category": "raw",
+    "fuel_s": 7200,
+    "gather_from": ["oak_tree", "pine_tree", "fallen_log"],
+    "default_yield": { "oak_tree": 2, "pine_tree": 2, "fallen_log": 1 },
+    "blocking_source": ["oak_tree", "pine_tree", "fallen_log"],
+    "map_char": "w",
+    "description": "timber for shelter, fire, and simple craft"
+  },
+  "stone": {
+    "weight": 1.2,
+    "category": "raw",
+    "gather_from": ["boulder", "loose_stone"],
+    "default_yield": { "boulder": 2, "loose_stone": 1 },
+    "blocking_source": ["boulder"],
+    "map_char": "s",
+    "description": "heavy rock for shelter, hearth, and chipping"
+  },
+  "seeds": {
+    "weight": 0.3,
+    "category": "raw",
+    "plantable": true,
+    "gather_from": ["wildflowers"],
+    "default_yield": { "wildflowers": 2 },
+    "blocking_source": [],
+    "map_char": "*",
+    "description": "wild seeds that grow into crops on moist soil"
+  },
+  "berries": {
+    "weight": 0.4,
+    "category": "food",
+    "food": 26.0,
+    "water": 6.0,
+    "gather_from": ["berry_bush"],
+    "default_yield": { "berry_bush": 1 },
+    "map_char": "b",
+    "description": "foraged wild berries, edible raw or roasted near fire"
+  },
+  "fiber": {
+    "weight": 0.3,
+    "category": "raw",
+    "gather_from": ["bush", "wildflowers"],
+    "default_yield": { "bush": 2, "wildflowers": 1 },
+    "map_char": "f",
+    "description": "tough plant stems suitable for twisting into cord"
+  },
+  "clay": {
+    "weight": 1.0,
+    "category": "raw",
+    "gather_from_terrain": ["shore"],
+    "default_terrain_yield": 2,
+    "map_char": "y",
+    "description": "wet bank clay found along shorelines"
+  },
+  "flint": {
+    "weight": 0.8,
+    "category": "raw",
+    "gather_from_terrain": ["rocky_ground"],
+    "default_terrain_yield": 2,
+    "map_char": "l",
+    "description": "chippable hard stone found on rocky ground"
+  },
+  "herb": {
+    "weight": 0.2,
+    "category": "raw",
+    "gather_from": ["wildflowers"],
+    "default_yield": { "wildflowers": 1 },
+    "map_char": "h",
+    "description": "soothing wild herb found among wildflowers"
+  },
+  "cord": {
+    "weight": 0.2,
+    "category": "crafted",
+    "map_char": "r",
+    "description": "twisted plant cordage for binding"
+  },
+  "bundle": {
+    "weight": 0.5,
+    "category": "gear",
+    "carry_bonus": 12,
+    "map_char": "u",
+    "description": "woven plant carry bundle (+12 carry capacity while held)"
+  },
+  "sharp_flint": {
+    "weight": 0.6,
+    "category": "gear",
+    "max_uses": 12,
+    "gather_bonus": { "wood": 1, "fiber": 1 },
+    "gather_energy_mult": 0.75,
+    "map_char": "k",
+    "description": "knapped flint edge (+1 wood/fiber gathered, -25% gather energy, 12 uses)"
+  },
+  "digging_stick": {
+    "weight": 0.9,
+    "category": "gear",
+    "max_uses": 15,
+    "gather_bonus": { "stone": 1, "clay": 1, "flint": 1 },
+    "gather_energy_mult": 0.8,
+    "map_char": "/",
+    "description": "fire-hardened stick tipped with flint (+1 stone/clay/flint gathered, 15 uses)"
+  },
+  "torch": {
+    "weight": 0.6,
+    "category": "gear",
+    "duration_s": 14400,
+    "portable_temp_bonus_c": 4.0,
+    "portable_night_vision_bonus": 2,
+    "map_char": "i",
+    "description": "lit bound wood stick (+4C warmth, +2 night vision while held, burns 4h)"
+  },
+  "roasted_berries": {
+    "weight": 0.35,
+    "category": "food",
+    "food": 44.0,
+    "water": 4.0,
+    "health": 4.0,
+    "map_char": "o",
+    "description": "fire-roasted berries (high food, slight healing)"
+  },
+  "clay_pot": {
+    "weight": 1.1,
+    "category": "vessel",
+    "map_char": "p",
+    "description": "fired clay vessel; fill near water to carry drinkable water"
+  },
+  "filled_pot": {
+    "weight": 1.5,
+    "category": "food",
+    "water": 48.0,
+    "returns_item": "clay_pot",
+    "map_char": "q",
+    "description": "clay vessel filled with drinking water (leaves empty clay_pot)"
+  },
+  "poultice": {
+    "weight": 0.25,
+    "category": "medicine",
+    "health": 24.0,
+    "food": 4.0,
+    "map_char": "+",
+    "description": "crushed herb and berry salve (+24 health)"
+  }
+}

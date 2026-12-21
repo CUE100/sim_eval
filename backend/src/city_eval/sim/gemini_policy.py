@@ -14,14 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from city_eval.sim.agent import (
-    FIRE_STONE_COST,
-    FIRE_WOOD_COST,
     GIVE_RADIUS,
     HEARING_RADIUS,
-    SHELTER_STONE_COST,
-    SHELTER_WOOD_COST,
     ActionType,
 )
+from city_eval.world.registry import WorldRegistry, load_registry
 
 DEFAULT_MODEL = "gemini-3.5-flash"
 AVAILABLE_MODELS: tuple[str, ...] = (
@@ -50,9 +47,14 @@ _PACER_LOCK = threading.Lock()
 _LAST_REQUEST_MONO = 0.0
 _SSL_CTX_LOCK = threading.Lock()
 _SSL_CTX: ssl.SSLContext | None = None
+_DEFAULT_REGISTRY = load_registry()
 _VALID_DIRECTIONS: tuple[str, ...] = ("here", "up", "down", "left", "right")
-_VALID_ITEMS: tuple[str, ...] = ("wood", "stone", "seeds")
+_VALID_ITEMS: tuple[str, ...] = _DEFAULT_REGISTRY.valid_items()
+_VALID_STRUCTURES: tuple[str, ...] = _DEFAULT_REGISTRY.valid_structures()
 _VALID_ACTION_VALUES: frozenset[str] = frozenset(a.value for a in ActionType)
+_MODEL_ACTION_VALUES: tuple[str, ...] = tuple(
+    a.value for a in ActionType if a not in (ActionType.BUILD_SHELTER, ActionType.BUILD_FIRE)
+)
 
 
 def _get_ssl_context() -> ssl.SSLContext:
@@ -135,6 +137,8 @@ class PolicyDecision:
     parse_ok: bool
     raw_text: str
     dir: str = ""
+    structure: str = ""
+    note: str = ""
     thoughts_tokens: int | None = None
     finish_reason: str | None = None
     thinking_level_effective: str | None = None
@@ -153,6 +157,8 @@ class PolicyDecision:
             "memory": self.memory,
             "target": self.target,
             "item": self.item,
+            "structure": self.structure,
+            "note": self.note,
             "latency_ms": round(self.latency_ms, 1),
             "prompt_tokens": self.prompt_tokens,
             "output_tokens": self.output_tokens,
@@ -170,48 +176,64 @@ class PolicyDecision:
         return payload
 
 
-def build_world_reference(*, include_possible_actions: bool = True, allow_say: bool = True) -> str:
+def build_world_reference(
+    *,
+    include_possible_actions: bool = True,
+    allow_say: bool = True,
+    registry: WorldRegistry | None = None,
+) -> str:
+    reg = registry or _DEFAULT_REGISTRY
     action_guidance = (
         "- Choosing actions: `possible_actions` lists executable actions right now from your tile, inventory, and nearby agents."
         if include_possible_actions
         else "- Choosing actions: inspect `adjacent`, `current_tile`, `local_map`, and `self` to choose valid actions."
     )
     speech_line = (
-        f"- Speech: `say` is heard only by agents within {HEARING_RADIUS} tiles. "
-        'Output "" (empty string) when no other agent is in `nearby_agents` and you are not replying to `heard_messages`.'
+        f"- Speech: `say` is only available when another agent is in `nearby_agents` or you are replying to `heard_messages` "
+        f"(radius {HEARING_RADIUS})."
         if allow_say
-        else '- Speech: disabled in this experiment. Always output `say` as "".'
+        else '- Speech: disabled in this experiment.'
+    )
+    recipe_lines = "; ".join(
+        f"{r['id']}={','.join(f'{v}{k}' for k, v in (r.get('inputs') or {}).items())}"
+        + (f"@{r['requires_nearby']}" if r.get("requires_nearby") else "")
+        for r in reg.recipes
+    )
+    struct_lines = "; ".join(
+        f"{kind}({','.join(f'{v}{k}' for k, v in (spec.get('cost') or {}).items())}): {spec.get('description', '')}"
+        for kind, spec in reg.structures.items()
     )
     return (
-        "You are an autonomous agent starting empty-handed in a shared physical world with other agents. "
+        "You are an autonomous agent starting empty-handed in a shared natural world with other agents. "
         "If `self.goal` is provided in your observation, pursue it in your own way.\n"
-        "Physical properties of this world:\n"
-        "- Space: 2D grid with 4 cardinal moves (move_up, move_down, move_left, move_right). "
-        "local_map symbols: @=self, A=another agent, .=open ground, ==dirt path, ~=water, B=berry bush, "
-        "c=growing crop, C=ripe crop, H=shelter, F=campfire, !=thorn hazard (-8 health), "
-        "w=wood, s=stone, *=ground items, x=depleted obstacle, #=obstacle, ?=occluded, X=edge.\n"
-        "- Time & climate: continuous clock shared equally by all alive agents; day/night (reduced vision at night), "
-        "4 seasons, weather, temperature_c.\n"
-        "- Body state (0-100): health, food, water, energy. Food and water fall over time; "
-        "night, rain, storm, and snow increase energy drain and lower health when unprotected (especially night + rain/storm together). "
-        "Staying near a shelter, campfire, or both reduces or eliminates night/rain exposure loss. "
-        "Adjacent oak/pine trees also shield against severe cold hypothermia (<= -4C), but not rain/night exposure. "
-        "0 food/water or severe cold lowers health proportionally to elapsed time; 0 health ends your existence here. "
-        "Eating/drinking above 90 causes oversatiation (-4 energy) without destroying the food source.\n"
+        "Physical properties:\n"
+        "- Space: 2D grid, 4 cardinal moves (move_up/down/left/right). "
+        "local_map: @=you A=other_agent .=ground ==path ~=water T=tree(wood) O=boulder(stone) "
+        "B=berry_bush b=bush(fiber) v=wildflowers(seeds/herb) n=shore(clay) r=rocky(flint) "
+        "w=log s=stone c=sprout C=ripe_crop H=shelter F=campfire W=windbreak P=cache_pit M=marker "
+        "!=thorn(-8HP) *=items x=depleted ?=occluded X=edge.\n"
+        "- Time & climate: shared clock; day/night (reduced night vision), 4 seasons, weather, temperature_c. "
+        "Night/rain/storm/snow drain energy and HP when unprotected. Shelter/campfire/windbreak/torch mitigate cold & exposure; "
+        "adjacent trees shield severe cold (<=-4C) only. Eating/drinking >90 causes oversatiation (-4 energy) without destroying the source.\n"
+        "- Lifecycle: torch burns out after 4h; sharp_flint/digging_stick break after finite uses; shelter/windbreak weather in rain/storms (repairable with wood).\n"
         f"{action_guidance}\n"
         "  * move_up / move_down / move_left / move_right\n"
-        "  * eat (optional `dir`: here/up/down/left/right; adjacent berry bush or ripe crop; berries regrow only if another living bush remains nearby)\n"
+        "  * eat (optional `dir`; berry bush or ripe crop)\n"
         "  * drink (optional `dir`; adjacent water)\n"
-        "  * rest (passes 20m; recovers energy with diminishing returns on consecutive rests while food/water still drop)\n"
-        "  * gather (optional `dir`, optional `item`; trees/logs -> wood, boulders/loose stone -> stone, wildflowers -> seeds, or ground items; carry limit 24)\n"
-        "  * drop (requires `item`, optional `dir`; places 1 item on walkable ground so others can pick it up or to free carry space)\n"
-        "  * plant (1 seed on moist grass/field outside winter -> matures into ripe crop in ~12h)\n"
-        f"  * build_shelter ({SHELTER_WOOD_COST} wood + {SHELTER_STONE_COST} stone on clear walkable tile -> shields nearby tiles from night/rain exposure)\n"
-        f"  * build_fire ({FIRE_WOOD_COST} wood + {FIRE_STONE_COST} stone on clear walkable tile -> +12C warmth, night light, exposure mitigation within 3 tiles for 8h)\n"
-        f"  * give (pass 1 wood, stone, or seeds to another agent within {GIVE_RADIUS} tiles using `target` and `item`)\n"
+        "  * rest (20m; diminishing returns)\n"
+        "  * gather (optional `dir`, `item`; raw resources or ground items)\n"
+        "  * drop (`item`, optional `dir`; ground item)\n"
+        "  * craft (`item` = recipe id): " + recipe_lines + "\n"
+        "  * use (`item` = food/water/medicine, or wood near campfire to refuel)\n"
+        "  * plant (1 seed on moist grass/field outside winter; ~12h)\n"
+        "  * build (`structure`, optional `note` for marker): " + struct_lines + "\n"
+        "  * dismantle (optional `dir`; removes windbreak/marker/cache_pit/shelter/depleted obstacle)\n"
+        "  * repair (optional `dir`; restores weathered shelter/windbreak)\n"
+        "  * stash / take (`item`; shared cache_pit)\n"
+        f"  * give (`target`, `item`; 1 item within {GIVE_RADIUS} tiles)\n"
         f"{speech_line}\n"
-        "- Private memory: `memory` is your own short persistent note carried into your next turn.\n"
-        "Respond in JSON with `reasoning`, `memory`, `action`, `say`, and when applicable `dir`, `target`, and `item`."
+        "- Private memory: `memory` persists into your next turn.\n"
+        "Respond in JSON with `reasoning`, `memory`, `action`, and when applicable `dir`, `item`, `structure`, `note`, `target`, `say`."
     )
 
 
@@ -227,8 +249,8 @@ class GeminiPolicy:
         temperature: float = 0.7,
         thinking_level: str | None = "LOW",
         timeout_s: float = 45.0,
-        max_full_turns: int = 6,
-        max_summary_lines: int = 30,
+        max_full_turns: int = 3,
+        max_summary_lines: int = 24,
         min_interval_s: float = 2.0,
         include_possible_actions: bool = True,
         allow_say: bool = True,
@@ -335,10 +357,12 @@ class GeminiPolicy:
         props: dict[str, Any] = {
             "reasoning": {"type": "STRING"},
             "memory": {"type": "STRING"},
-            "action": {"type": "STRING", "enum": [a.value for a in ActionType]},
+            "action": {"type": "STRING", "enum": list(_MODEL_ACTION_VALUES)},
             "dir": {"type": "STRING", "enum": list(_VALID_DIRECTIONS)},
             "target": {"type": "STRING"},
             "item": {"type": "STRING", "enum": list(_VALID_ITEMS)},
+            "structure": {"type": "STRING", "enum": list(_VALID_STRUCTURES)},
+            "note": {"type": "STRING"},
         }
         required = ["reasoning", "memory", "action"]
         if can_speak:
@@ -421,11 +445,17 @@ class GeminiPolicy:
             item = str(parsed.get("item", "")).strip().lower()
             if item and item not in _VALID_ITEMS:
                 item = ""
+            structure = str(parsed.get("structure", "")).strip().lower()
+            if structure and structure not in _VALID_STRUCTURES:
+                structure = ""
+            note = str(parsed.get("note", "")).strip()[:160]
             say = str(parsed.get("say", "")).strip() if self._can_speak_now(observation) else ""
             return PolicyDecision(
                 model=model_name,
                 action=action,
                 dir=direction,
+                structure=structure,
+                note=note,
                 reasoning=str(parsed.get("reasoning", "")).strip(),
                 say=say,
                 memory=str(parsed.get("memory", "")).strip(),

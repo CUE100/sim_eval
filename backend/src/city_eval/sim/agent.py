@@ -13,6 +13,7 @@ from city_eval.world.climate import (
     WeatherType,
     compute_environment,
 )
+from city_eval.world.registry import WorldRegistry, load_registry
 from city_eval.world.types import FeatureType, TerrainType, Tile, WorldState
 
 
@@ -27,8 +28,15 @@ class ActionType(StrEnum):
     GATHER = "gather"
     DROP = "drop"
     PLANT = "plant"
+    CRAFT = "craft"
+    USE = "use"
+    BUILD = "build"
     BUILD_SHELTER = "build_shelter"
     BUILD_FIRE = "build_fire"
+    DISMANTLE = "dismantle"
+    REPAIR = "repair"
+    STASH = "stash"
+    TAKE = "take"
     GIVE = "give"
 
 
@@ -51,17 +59,7 @@ TARGET_DELTAS: dict[str, tuple[int, int]] = {
     **DIR_DELTAS,
 }
 
-_VALID_ITEMS: tuple[str, ...] = ("wood", "stone", "seeds")
 _REST_RECOVERY_SCHEDULE: tuple[float, ...] = (18.0, 11.0, 5.0, 0.0)
-
-_RESOURCE_INITIAL_YIELD: dict[FeatureType, tuple[str, int]] = {
-    FeatureType.FALLEN_LOG: ("wood", 1),
-    FeatureType.OAK_TREE: ("wood", 2),
-    FeatureType.PINE_TREE: ("wood", 2),
-    FeatureType.LOOSE_STONE: ("stone", 1),
-    FeatureType.BOULDER: ("stone", 2),
-    FeatureType.WILDFLOWERS: ("seeds", 2),
-}
 
 _NON_BLOCKING_RESOURCES: frozenset[FeatureType] = frozenset(
     {FeatureType.LOOSE_STONE, FeatureType.WILDFLOWERS}
@@ -73,15 +71,17 @@ DEHYDRATION_HP_PER_H = 15.0
 EXHAUSTION_HP_PER_H = 6.0
 HYPOTHERMIA_HP_PER_H = 9.0
 
-SHELTER_WOOD_COST = 4
-SHELTER_STONE_COST = 2
-FIRE_WOOD_COST = 2
-FIRE_STONE_COST = 1
-FIRE_DURATION_S = 8.0 * SECONDS_PER_HOUR
+# Legacy constants loaded from structures.json so callers importing them stay in sync.
+_DEFAULT_REG = load_registry()
+SHELTER_WOOD_COST = int(_DEFAULT_REG.structure_prop("shelter", "cost", {}).get("wood", 4))
+SHELTER_STONE_COST = int(_DEFAULT_REG.structure_prop("shelter", "cost", {}).get("stone", 2))
+FIRE_WOOD_COST = int(_DEFAULT_REG.structure_prop("campfire", "cost", {}).get("wood", 2))
+FIRE_STONE_COST = int(_DEFAULT_REG.structure_prop("campfire", "cost", {}).get("stone", 1))
+FIRE_DURATION_S = float(_DEFAULT_REG.structure_prop("campfire", "duration_s", 8.0 * SECONDS_PER_HOUR))
 CROP_MATURE_S = 12.0 * SECONDS_PER_HOUR
 HEARING_RADIUS = 8
 GIVE_RADIUS = 2
-DEFAULT_GOAL = "Build a civilization with other agents."
+DEFAULT_GOAL = ""
 
 
 @dataclass(slots=True)
@@ -112,8 +112,13 @@ class Structure:
     y: int
     built_by: str
     expires_at_s: float | None = None
+    storage: dict[str, int] = field(default_factory=dict)
+    note: str = ""
+    durability: float | None = None
 
     def is_active(self, world_time_s: float) -> bool:
+        if self.durability is not None and self.durability <= 0.0:
+            return False
         return self.expires_at_s is None or world_time_s < self.expires_at_s
 
     def to_dict(self, world_time_s: float) -> dict[str, Any]:
@@ -122,44 +127,186 @@ class Structure:
             if self.expires_at_s is not None
             else None
         )
-        return {
+        payload: dict[str, Any] = {
             "kind": self.kind,
             "x": self.x,
             "y": self.y,
             "built_by": self.built_by,
             "hours_remaining": rem_h,
         }
+        if self.durability is not None:
+            payload["durability_pct"] = round(max(0.0, self.durability), 1)
+        if self.storage:
+            payload["storage"] = dict(sorted((k, v) for k, v in self.storage.items() if v > 0))
+        if self.note:
+            payload["note"] = self.note
+        return payload
 
 
-@dataclass(slots=True)
 class AgentState:
-    agent_id: str
-    name: str
-    x: int
-    y: int
-    goal: str = DEFAULT_GOAL
-    health: float = 100.0
-    food: float = 80.0
-    water: float = 80.0
-    energy: float = 85.0
-    wood: int = 0
-    stone: int = 0
-    seeds: int = 0
-    max_carry: int = 24
-    base_vision_radius: int = 7
-    alive: bool = True
-    consecutive_rests: int = 0
-    inbox: list[dict[str, Any]] = field(default_factory=list)
-    last_said: str = ""
-    last_action: str = ""
-    memory: str = ""
-    recently_heard: bool = False
+    """Agent state backed by a flexible inventory dict with wood/stone/seeds properties."""
+
+    __slots__ = (
+        "agent_id",
+        "name",
+        "x",
+        "y",
+        "goal",
+        "health",
+        "food",
+        "water",
+        "energy",
+        "inventory",
+        "max_carry",
+        "base_vision_radius",
+        "alive",
+        "consecutive_rests",
+        "inbox",
+        "last_said",
+        "last_action",
+        "memory",
+        "recently_heard",
+        "item_durability",
+        "torch_burn_s",
+    )
+
+    def __init__(
+        self,
+        agent_id: str,
+        name: str,
+        x: int,
+        y: int,
+        goal: str = DEFAULT_GOAL,
+        health: float = 100.0,
+        food: float = 80.0,
+        water: float = 80.0,
+        energy: float = 85.0,
+        wood: int = 0,
+        stone: int = 0,
+        seeds: int = 0,
+        inventory: dict[str, int] | None = None,
+        max_carry: int = 12,
+        base_vision_radius: int = 7,
+        alive: bool = True,
+        consecutive_rests: int = 0,
+        inbox: list[dict[str, Any]] | None = None,
+        last_said: str = "",
+        last_action: str = "",
+        memory: str = "",
+        recently_heard: bool = False,
+    ) -> None:
+        self.agent_id = agent_id
+        self.name = name
+        self.x = x
+        self.y = y
+        self.goal = goal
+        self.health = health
+        self.food = food
+        self.water = water
+        self.energy = energy
+        self.inventory: dict[str, int] = {}
+        self.item_durability: dict[str, int] = {}
+        self.torch_burn_s: float = 0.0
+        if inventory:
+            for k, v in inventory.items():
+                if v > 0:
+                    self.inventory[k] = int(v)
+        if wood:
+            self.inventory["wood"] = self.inventory.get("wood", 0) + int(wood)
+        if stone:
+            self.inventory["stone"] = self.inventory.get("stone", 0) + int(stone)
+        if seeds:
+            self.inventory["seeds"] = self.inventory.get("seeds", 0) + int(seeds)
+        for k, v in self.inventory.items():
+            if v > 0:
+                max_uses = _DEFAULT_REG.item_prop(k, "max_uses")
+                if max_uses is not None:
+                    self.item_durability[k] = int(max_uses)
+                dur_s = _DEFAULT_REG.item_prop(k, "duration_s")
+                if dur_s is not None and k == "torch":
+                    self.torch_burn_s = max(self.torch_burn_s, float(dur_s))
+        self.max_carry = max_carry
+        self.base_vision_radius = base_vision_radius
+        self.alive = alive
+        self.consecutive_rests = consecutive_rests
+        self.inbox: list[dict[str, Any]] = list(inbox) if inbox else []
+        self.last_said = last_said
+        self.last_action = last_action
+        self.memory = memory
+        self.recently_heard = recently_heard
+
+    def get_item(self, name: str) -> int:
+        return self.inventory.get(name, 0)
+
+    def add_item(self, name: str, qty: int = 1) -> None:
+        if qty <= 0:
+            return
+        self.inventory[name] = self.inventory.get(name, 0) + qty
+        max_uses = _DEFAULT_REG.item_prop(name, "max_uses")
+        if max_uses is not None and name not in self.item_durability:
+            self.item_durability[name] = int(max_uses)
+        if name == "torch":
+            dur_s = _DEFAULT_REG.item_prop("torch", "duration_s")
+            if dur_s is not None and self.torch_burn_s <= 0.0:
+                self.torch_burn_s = float(dur_s)
+
+    def remove_item(self, name: str, qty: int = 1) -> bool:
+        if qty <= 0:
+            return True
+        have = self.inventory.get(name, 0)
+        if have < qty:
+            return False
+        if have == qty:
+            del self.inventory[name]
+        else:
+            self.inventory[name] = have - qty
+        return True
+
+    def _set_item(self, name: str, val: int) -> None:
+        if val <= 0:
+            self.inventory.pop(name, None)
+        else:
+            self.inventory[name] = int(val)
+
+    @property
+    def wood(self) -> int:
+        return self.inventory.get("wood", 0)
+
+    @wood.setter
+    def wood(self, val: int) -> None:
+        self._set_item("wood", val)
+
+    @property
+    def stone(self) -> int:
+        return self.inventory.get("stone", 0)
+
+    @stone.setter
+    def stone(self, val: int) -> None:
+        self._set_item("stone", val)
+
+    @property
+    def seeds(self) -> int:
+        return self.inventory.get("seeds", 0)
+
+    @seeds.setter
+    def seeds(self, val: int) -> None:
+        self._set_item("seeds", val)
 
     @property
     def carried_total(self) -> int:
-        return self.wood + self.stone + self.seeds
+        return sum(self.inventory.values())
 
-    def to_dict(self) -> dict[str, Any]:
+    def effective_max_carry(self, registry: WorldRegistry | None = None) -> int:
+        reg = registry or _DEFAULT_REG
+        bonus = 0
+        for name, qty in self.inventory.items():
+            if qty > 0:
+                bonus += int(reg.item_prop(name, "carry_bonus", 0)) * qty
+        return self.max_carry + bonus
+
+    def to_dict(self, registry: WorldRegistry | None = None, *, compact: bool = False) -> dict[str, Any]:
+        eff_cap = self.effective_max_carry(registry)
+        inv_clean = dict(sorted((k, v) for k, v in self.inventory.items() if v > 0))
         payload: dict[str, Any] = {
             "agent_id": self.agent_id,
             "name": self.name,
@@ -169,13 +316,19 @@ class AgentState:
             "food": round(self.food, 2),
             "water": round(self.water, 2),
             "energy": round(self.energy, 2),
-            "wood": self.wood,
-            "stone": self.stone,
-            "seeds": self.seeds,
-            "max_carry": self.max_carry,
+            "inventory": inv_clean,
+            "max_carry": eff_cap,
             "alive": self.alive,
             "memory": self.memory,
         }
+        if not compact:
+            payload["wood"] = self.wood
+            payload["stone"] = self.stone
+            payload["seeds"] = self.seeds
+        if self.item_durability:
+            payload["tool_uses"] = dict(sorted(self.item_durability.items()))
+        if self.get_item("torch") > 0 and self.torch_burn_s > 0.0:
+            payload["torch_hours_left"] = round(self.torch_burn_s / SECONDS_PER_HOUR, 2)
         if self.goal:
             payload["goal"] = self.goal
         return payload
@@ -192,6 +345,17 @@ class EvalMetrics:
     crops_harvested: int = 0
     shelters_built: int = 0
     fires_built: int = 0
+    structures_built: int = 0
+    structures_dismantled: int = 0
+    structures_repaired: int = 0
+    fires_refueled: int = 0
+    tools_broken: int = 0
+    torches_burned_out: int = 0
+    markers_placed: int = 0
+    items_crafted: int = 0
+    items_used: int = 0
+    items_stashed: int = 0
+    items_taken: int = 0
     messages_sent: int = 0
     alone_speech_suppressed: int = 0
     items_given: int = 0
@@ -205,6 +369,7 @@ class EvalMetrics:
     wood_gathered: int = 0
     stone_gathered: int = 0
     seeds_gathered: int = 0
+    other_gathered: int = 0
     cause_of_death: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -218,6 +383,17 @@ class EvalMetrics:
             "crops_harvested": self.crops_harvested,
             "shelters_built": self.shelters_built,
             "fires_built": self.fires_built,
+            "structures_built": self.structures_built,
+            "structures_dismantled": self.structures_dismantled,
+            "structures_repaired": self.structures_repaired,
+            "fires_refueled": self.fires_refueled,
+            "tools_broken": self.tools_broken,
+            "torches_burned_out": self.torches_burned_out,
+            "markers_placed": self.markers_placed,
+            "items_crafted": self.items_crafted,
+            "items_used": self.items_used,
+            "items_stashed": self.items_stashed,
+            "items_taken": self.items_taken,
             "messages_sent": self.messages_sent,
             "alone_speech_suppressed": self.alone_speech_suppressed,
             "items_given": self.items_given,
@@ -231,6 +407,7 @@ class EvalMetrics:
             "wood_gathered": self.wood_gathered,
             "stone_gathered": self.stone_gathered,
             "seeds_gathered": self.seeds_gathered,
+            "other_gathered": self.other_gathered,
             "cause_of_death": self.cause_of_death,
         }
 
@@ -279,7 +456,14 @@ class StepResult:
         }
 
 
-def _has_line_of_sight(world: WorldState, x0: int, y0: int, x1: int, y1: int) -> bool:
+def _has_line_of_sight(
+    world: WorldState,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    sight_blockers: set[tuple[int, int]] | None = None,
+) -> bool:
     dx = abs(x1 - x0)
     dy = abs(y1 - y0)
     sx = 1 if x0 < x1 else -1
@@ -298,6 +482,8 @@ def _has_line_of_sight(world: WorldState, x0: int, y0: int, x1: int, y1: int) ->
         if (cx, cy) == (x1, y1):
             return True
         if not world.in_bounds(cx, cy) or world.tile_at(cx, cy).blocks_sight:
+            return False
+        if sight_blockers and (cx, cy) in sight_blockers:
             return False
     return True
 
@@ -336,12 +522,15 @@ class SimulationEngine:
         world: WorldState,
         agents: AgentState | list[AgentState],
         *,
+        registry: WorldRegistry | None = None,
         include_possible_actions: bool = True,
         include_other_inventory: bool = True,
         include_legend: bool = True,
         allow_say: bool = True,
+        compact_obs: bool = True,
     ) -> None:
         self.world = world
+        self.registry: WorldRegistry = registry or load_registry()
         agent_list = [agents] if isinstance(agents, AgentState) else list(agents)
         if not agent_list:
             raise ValueError("SimulationEngine requires at least one agent.")
@@ -354,6 +543,7 @@ class SimulationEngine:
         self.include_other_inventory = include_other_inventory
         self.include_legend = include_legend
         self.allow_say = allow_say
+        self.compact_obs = compact_obs
 
         self.depleted_bushes: set[tuple[int, int]] = set()
         self.depleted_resources: set[tuple[int, int]] = set()
@@ -384,11 +574,28 @@ class SimulationEngine:
         return self.agent if agent_id is None else self.agents[agent_id]
 
     def _sync_world_agents(self) -> None:
-        self.world.agents = [self.agents[aid].to_dict() for aid in self.agent_order]
+        self.world.agents = [self.agents[aid].to_dict(self.registry) for aid in self.agent_order]
 
     def _active_structures(self) -> list[Structure]:
         self.structures = [s for s in self.structures if s.is_active(self.world.world_time_s)]
         return self.structures
+
+    def _sight_blocking_structures(self) -> set[tuple[int, int]]:
+        return {
+            (s.x, s.y)
+            for s in self._active_structures()
+            if bool(self.registry.structure_prop(s.kind, "blocks_sight", False))
+        }
+
+    def _is_tile_walkable(self, x: int, y: int) -> bool:
+        if not self.world.in_bounds(x, y):
+            return False
+        if not self.world.tile_at(x, y).walkable:
+            return False
+        return not any(
+            s.x == x and s.y == y and bool(self.registry.structure_prop(s.kind, "solid", False))
+            for s in self._active_structures()
+        )
 
     def _ground_items_list(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -409,7 +616,7 @@ class SimulationEngine:
         if preferred and bag.get(preferred, 0) > 0:
             kind = preferred
         else:
-            kind = next((k for k in _VALID_ITEMS if bag.get(k, 0) > 0), None)  # type: ignore[assignment]
+            kind = next((k for k in sorted(bag) if bag[k] > 0), None)
             if kind is None:
                 return None
         bag[kind] -= 1
@@ -419,18 +626,46 @@ class SimulationEngine:
             del self.ground_items[(x, y)]
         return kind
 
-    def _near_campfire(self, x: int, y: int, radius: int = 3) -> bool:
-        r2 = radius * radius
-        return any(
-            s.kind == "campfire" and (s.x - x) ** 2 + (s.y - y) ** 2 <= r2
-            for s in self._active_structures()
-        )
+    def _struct_within(self, x: int, y: int, kind: str) -> Structure | None:
+        radius = int(self.registry.structure_prop(kind, "radius", 1))
+        metric = str(self.registry.structure_prop(kind, "radius_metric", "chebyshev"))
+        for s in self._active_structures():
+            if s.kind != kind:
+                continue
+            dx, dy = s.x - x, s.y - y
+            if metric == "euclidean":
+                if dx * dx + dy * dy <= radius * radius:
+                    return s
+            else:
+                if abs(dx) <= radius and abs(dy) <= radius:
+                    return s
+        return None
+
+    def _near_campfire(self, x: int, y: int) -> bool:
+        return self._struct_within(x, y, "campfire") is not None
 
     def _near_shelter(self, x: int, y: int) -> bool:
-        return any(
-            s.kind == "shelter" and abs(s.x - x) <= 1 and abs(s.y - y) <= 1
-            for s in self._active_structures()
-        )
+        for s in self._active_structures():
+            if self.registry.structure_prop(s.kind, "exposure_role") != "shelter":
+                continue
+            radius = int(self.registry.structure_prop(s.kind, "radius", 1))
+            if abs(s.x - x) <= radius and abs(s.y - y) <= radius:
+                return True
+        return False
+
+    def _nearby_structure_with_prop(self, ag: AgentState, prop_name: str, max_dist: int = 1) -> Structure | None:
+        for s in self._active_structures():
+            if self.registry.structure_prop(s.kind, prop_name, False):
+                if abs(s.x - ag.x) <= max_dist and abs(s.y - ag.y) <= max_dist:
+                    return s
+        return None
+
+    def _has_requirement_nearby(self, ag: AgentState, req: str | None) -> bool:
+        if not req:
+            return True
+        if req == "water":
+            return self._adjacent_water(ag) is not None
+        return self._struct_within(ag.x, ag.y, req) is not None
 
     def current_environment(self, agent_id: str | None = None) -> EnvironmentSnapshot:
         ag = self.get_agent(agent_id)
@@ -443,12 +678,19 @@ class SimulationEngine:
         )
         temp_c = base_env.temperature_c
         vis = base_env.vision_radius
-        if self._near_campfire(ag.x, ag.y):
-            temp_c += 12.0
-            if base_env.time_of_day is TimeOfDay.NIGHT:
-                vis = min(ag.base_vision_radius, vis + 2)
-        if self._near_shelter(ag.x, ag.y):
-            temp_c += 4.0
+        for kind in self.registry.valid_structures():
+            if self._struct_within(ag.x, ag.y, kind) is not None:
+                temp_c += float(self.registry.structure_prop(kind, "temp_bonus_c", 0.0))
+                vb = int(self.registry.structure_prop(kind, "vision_bonus_night", 0))
+                if vb > 0 and base_env.time_of_day is TimeOfDay.NIGHT:
+                    vis = min(ag.base_vision_radius, vis + vb)
+        # Portable gear effects (e.g., lit torch).
+        for item_name, qty in ag.inventory.items():
+            if qty > 0:
+                temp_c += float(self.registry.item_prop(item_name, "portable_temp_bonus_c", 0.0))
+                pvb = int(self.registry.item_prop(item_name, "portable_night_vision_bonus", 0))
+                if pvb > 0 and base_env.time_of_day is TimeOfDay.NIGHT:
+                    vis = min(ag.base_vision_radius, vis + pvb)
         return EnvironmentSnapshot(
             world_time_s=base_env.world_time_s,
             day=base_env.day,
@@ -508,24 +750,65 @@ class SimulationEngine:
             return True
         return any(t.feature in (FeatureType.OAK_TREE, FeatureType.PINE_TREE) for _, t in self._cardinal_tiles(ag))
 
-    def _resource_left(self, tile: Tile) -> int:
-        if tile.feature not in _RESOURCE_INITIAL_YIELD:
-            return 0
-        key = (tile.x, tile.y)
-        return self.resource_remaining.get(key, _RESOURCE_INITIAL_YIELD[tile.feature][1])
+    def _tile_gather_options(self, tile: Tile) -> list[tuple[str, int]]:
+        """Return [(item_name, remaining_yield)] for a tile from items.json."""
+        pos = (tile.x, tile.y)
+        if tile.feature is FeatureType.BERRY_BUSH and pos in self.depleted_bushes:
+            return []
+        opts = self.registry.gatherable_items_for(tile.feature.value, tile.terrain.value)
+        if not opts:
+            return []
+        # Use single node yield pool across the tile's feature/terrain items.
+        max_default = max(y for _, y in opts)
+        rem = self.resource_remaining.get(pos, max_default)
+        if rem <= 0:
+            return []
+        return [(item_name, rem) for item_name, _ in opts]
 
-    def _gather_candidates(self, ag: AgentState) -> list[tuple[str, Tile, str]]:
-        """Return (dir, tile, source_kind) where source_kind is 'ground_item' or feature name."""
-        out: list[tuple[str, Tile, str]] = []
+    def _resource_left(self, tile: Tile) -> int:
+        opts = self._tile_gather_options(tile)
+        return opts[0][1] if opts else 0
+
+    def _gather_tool_bonus(self, ag: AgentState, item_name: str) -> tuple[int, float, str | None]:
+        bonus = 0
+        energy_mult = 1.0
+        used_tool: str | None = None
+        for owned, qty in ag.inventory.items():
+            if qty <= 0:
+                continue
+            gb = self.registry.item_prop(owned, "gather_bonus") or {}
+            if item_name in gb and int(gb[item_name]) > bonus:
+                bonus = int(gb[item_name])
+                energy_mult = min(energy_mult, float(self.registry.item_prop(owned, "gather_energy_mult", 1.0)))
+                used_tool = owned
+        return bonus, energy_mult, used_tool
+
+    def _record_gathered_metric(self, m: EvalMetrics, item_name: str, qty: int) -> None:
+        if item_name == "wood":
+            m.wood_gathered += qty
+        elif item_name == "stone":
+            m.stone_gathered += qty
+        elif item_name == "seeds":
+            m.seeds_gathered += qty
+        else:
+            m.other_gathered += qty
+
+    def _gather_candidates(self, ag: AgentState) -> list[tuple[str, Tile, str, str]]:
+        """Return (dir, tile, source_kind, item_name)."""
+        out: list[tuple[str, Tile, str, str]] = []
         for d_name in ("here", "up", "down", "left", "right"):
             tile = self._resolve_target_tile(ag, d_name)
             if tile is None:
                 continue
             pos = (tile.x, tile.y)
-            if self.ground_items.get(pos):
-                out.append((d_name, tile, "ground_item"))
-            if self._resource_left(tile) > 0:
-                out.append((d_name, tile, tile.feature.value))
+            bag = self.ground_items.get(pos)
+            if bag:
+                for it, qty in sorted(bag.items()):
+                    if qty > 0:
+                        out.append((d_name, tile, "ground_item", it))
+            for it, _ in self._tile_gather_options(tile):
+                src_label = tile.feature.value if tile.feature is not FeatureType.NONE else tile.terrain.value
+                out.append((d_name, tile, src_label, it))
         return out
 
     def _living_bushes_near(self, bx: int, by: int, radius: int = 4) -> int:
@@ -539,6 +822,17 @@ class SimulationEngine:
         )
 
     def _advance_world_ecology(self, dt_s: float, env: EnvironmentSnapshot) -> list[tuple[int, int]]:
+        dt_h = max(0.0, dt_s) / SECONDS_PER_HOUR
+        if env.weather in (WeatherType.RAIN, WeatherType.STORM) and dt_h > 0.0:
+            for s in list(self.structures):
+                if s.durability is None:
+                    continue
+                rate_key = "storm_decay_per_h" if env.weather is WeatherType.STORM else "rain_decay_per_h"
+                decay = float(self.registry.structure_prop(s.kind, rate_key, 0.0)) * dt_h
+                if decay > 0.0:
+                    s.durability = max(0.0, s.durability - decay)
+            self._active_structures()
+
         if env.season is not Season.WINTER:
             growth_mult = 1.4 if env.weather in (WeatherType.RAIN, WeatherType.STORM) else 1.0
             for crop in self.crops.values():
@@ -664,21 +958,24 @@ class SimulationEngine:
         ):
             ag.health = min(100.0, ag.health + 1.5 * dt_h)
 
+    def _can_afford(self, ag: AgentState, cost: dict[str, int]) -> bool:
+        return all(ag.get_item(k) >= int(v) for k, v in cost.items())
+
     def possible_actions(self, ag: AgentState, env: EnvironmentSnapshot | None = None) -> list[dict[str, Any]]:
         if not ag.alive:
             return []
         cur_env = env if env is not None else self.current_environment(ag.agent_id)
         options: list[dict[str, Any]] = []
+        eff_cap = ag.effective_max_carry(self.registry)
 
         for act, (dx, dy) in MOVE_DELTAS.items():
             nx, ny = ag.x + dx, ag.y + dy
-            if self.world.in_bounds(nx, ny):
+            if self._is_tile_walkable(nx, ny):
                 dest = self.world.tile_at(nx, ny)
-                if dest.walkable:
-                    entry: dict[str, Any] = {"action": act.value, "to": [nx, ny], "terrain": dest.terrain.value}
-                    if dest.hazard_damage > 0.0:
-                        entry["warning"] = f"hazard_{dest.feature.value}_-{dest.hazard_damage:.0f}hp"
-                    options.append(entry)
+                entry: dict[str, Any] = {"action": act.value, "to": [nx, ny], "terrain": dest.terrain.value}
+                if dest.hazard_damage > 0.0:
+                    entry["warning"] = f"hazard_{dest.feature.value}_-{dest.hazard_damage:.0f}hp"
+                options.append(entry)
 
         ripe_crop = self._nearby_ripe_crop(ag)
         if ripe_crop is not None:
@@ -709,36 +1006,43 @@ class SimulationEngine:
                 gain += 4.0
             options.append({"action": ActionType.REST.value, "energy_gain": int(gain)})
 
-        if ag.carried_total < ag.max_carry:
-            for d_name, tile, source_kind in self._gather_candidates(ag):
-                if source_kind == "ground_item":
-                    bag = self.ground_items[(tile.x, tile.y)]
-                    for item_name, qty in sorted(bag.items()):
-                        if qty > 0:
-                            options.append(
-                                {
-                                    "action": ActionType.GATHER.value,
-                                    "dir": d_name,
-                                    "item": item_name,
-                                    "from": "ground_item",
-                                    "remaining": qty,
-                                }
-                            )
-                else:
-                    res_kind, _ = _RESOURCE_INITIAL_YIELD[tile.feature]
-                    options.append(
-                        {
-                            "action": ActionType.GATHER.value,
-                            "dir": d_name,
-                            "item": res_kind,
-                            "from": source_kind,
-                            "remaining": self._resource_left(tile),
-                        }
-                    )
+        if ag.carried_total < eff_cap:
+            for d_name, tile, source_kind, item_name in self._gather_candidates(ag):
+                rem = (
+                    self.ground_items[(tile.x, tile.y)][item_name]
+                    if source_kind == "ground_item"
+                    else self._resource_left(tile)
+                )
+                options.append(
+                    {
+                        "action": ActionType.GATHER.value,
+                        "dir": d_name,
+                        "item": item_name,
+                        "from": source_kind,
+                        "remaining": rem,
+                    }
+                )
 
-        for item_name in _VALID_ITEMS:
-            if getattr(ag, item_name) > 0:
-                options.append({"action": ActionType.DROP.value, "dir": "here", "item": item_name})
+        # Inventory-driven `use` (edibles, medicine, filled vessels, and fire fuel)
+        near_fuel_target = self._nearby_structure_with_prop(ag, "accepts_fuel", max_dist=3)
+        for item_name, qty in sorted(ag.inventory.items()):
+            if qty <= 0:
+                continue
+            spec = self.registry.item(item_name) or {}
+            if spec.get("food") or spec.get("water") or spec.get("health"):
+                options.append({"action": ActionType.USE.value, "item": item_name})
+            if spec.get("fuel_s") and near_fuel_target is not None:
+                options.append({"action": ActionType.USE.value, "item": item_name, "target": near_fuel_target.kind})
+            options.append({"action": ActionType.DROP.value, "dir": "here", "item": item_name})
+
+        # Data-driven `craft` recipes
+        for recipe in self.registry.recipes:
+            if not self._can_afford(ag, recipe.get("inputs") or {}):
+                continue
+            req = recipe.get("requires_nearby")
+            if not self._has_requirement_nearby(ag, req):
+                continue
+            options.append({"action": ActionType.CRAFT.value, "item": recipe["id"]})
 
         cur_tile = self.world.tile_at(ag.x, ag.y)
         has_struct_here = any(s.x == ag.x and s.y == ag.y for s in self._active_structures())
@@ -753,32 +1057,57 @@ class SimulationEngine:
         ):
             options.append({"action": ActionType.PLANT.value})
 
-        can_build_here = cur_tile.walkable and not has_struct_here and not has_crop_here
-        if can_build_here and ag.wood >= SHELTER_WOOD_COST and ag.stone >= SHELTER_STONE_COST:
-            options.append(
-                {
-                    "action": ActionType.BUILD_SHELTER.value,
-                    "cost": {"wood": SHELTER_WOOD_COST, "stone": SHELTER_STONE_COST},
-                }
+        # Data-driven `build` (canonical interface; legacy aliases still accepted in step()).
+        if cur_tile.walkable and not has_struct_here and not has_crop_here:
+            for kind, spec in self.registry.structures.items():
+                cost = spec.get("cost") or {}
+                if not self._can_afford(ag, cost):
+                    continue
+                options.append({"action": ActionType.BUILD.value, "structure": kind, "cost": dict(cost)})
+
+        # Dismantle adjacent/current removable structures or depleted obstacles.
+        for d_name in ("here", "up", "down", "left", "right"):
+            t = self._resolve_target_tile(ag, d_name)
+            if t is None:
+                continue
+            st = next(
+                (
+                    s
+                    for s in self._active_structures()
+                    if s.x == t.x and s.y == t.y and s.kind in ("windbreak", "marker", "cache_pit", "shelter")
+                ),
+                None,
             )
-        if can_build_here and ag.wood >= FIRE_WOOD_COST and ag.stone >= FIRE_STONE_COST:
-            options.append(
-                {
-                    "action": ActionType.BUILD_FIRE.value,
-                    "cost": {"wood": FIRE_WOOD_COST, "stone": FIRE_STONE_COST},
-                }
-            )
+            if st is not None:
+                options.append({"action": ActionType.DISMANTLE.value, "dir": d_name, "structure": st.kind})
+                if st.durability is not None and st.durability < 95.0:
+                    rc = self.registry.structure_prop(st.kind, "repair_cost") or {}
+                    if self._can_afford(ag, rc):
+                        options.append({"action": ActionType.REPAIR.value, "dir": d_name, "structure": st.kind})
+            elif (t.x, t.y) in self.depleted_resources and t.feature not in _NON_BLOCKING_RESOURCES:
+                options.append({"action": ActionType.DISMANTLE.value, "dir": d_name, "from": t.feature.value})
+
+        # Shared storage pit stash / take
+        pit = self._nearby_structure_with_prop(ag, "is_storage", max_dist=1)
+        if pit is not None:
+            for item_name, qty in sorted(ag.inventory.items()):
+                if qty > 0:
+                    options.append({"action": ActionType.STASH.value, "item": item_name})
+            if ag.carried_total < eff_cap:
+                for item_name, qty in sorted(pit.storage.items()):
+                    if qty > 0:
+                        options.append({"action": ActionType.TAKE.value, "item": item_name})
 
         r2 = GIVE_RADIUS * GIVE_RADIUS
         for other in self.agents.values():
             if (
                 other.agent_id != ag.agent_id
                 and other.alive
-                and other.carried_total < other.max_carry
+                and other.carried_total < other.effective_max_carry(self.registry)
                 and (other.x - ag.x) ** 2 + (other.y - ag.y) ** 2 <= r2
             ):
-                for item_name in _VALID_ITEMS:
-                    if getattr(ag, item_name) > 0:
+                for item_name, qty in sorted(ag.inventory.items()):
+                    if qty > 0:
                         options.append({"action": ActionType.GIVE.value, "target": other.name, "item": item_name})
 
         return options
@@ -793,32 +1122,44 @@ class SimulationEngine:
         if (nx, ny) in other_pos:
             return "A"
         if (nx, ny) in struct_at:
-            return "H" if struct_at[(nx, ny)].kind == "shelter" else "F"
+            return self.registry.structure_map_char(struct_at[(nx, ny)].kind)
         if (nx, ny) in self.crops:
             return "C" if self.crops[(nx, ny)].ripe else "c"
         bag = self.ground_items.get((nx, ny))
         if bag:
             if len(bag) == 1:
                 only = next(iter(bag))
-                return "w" if only == "wood" else ("s" if only == "stone" else "*")
+                return self.registry.item_map_char(only)
             return "*"
         t = self.world.tile_at(nx, ny)
         if self._is_water_tile(t):
             return "~"
         if t.feature is FeatureType.BERRY_BUSH and (nx, ny) not in self.depleted_bushes:
             return "B"
+        if t.feature is FeatureType.BUSH:
+            return "b"
+        if t.feature is FeatureType.WILDFLOWERS and (nx, ny) not in self.depleted_resources:
+            return "v"
         if t.feature is FeatureType.THORN_BRAMBLE:
             return "!"
         if t.feature is FeatureType.LOOSE_STONE and self._resource_left(t) > 0:
             return "s"
         if t.feature is FeatureType.FALLEN_LOG and self._resource_left(t) > 0:
             return "w"
-        if t.feature in _RESOURCE_INITIAL_YIELD and (nx, ny) in self.depleted_resources:
+        if (nx, ny) in self.depleted_resources and t.feature is not FeatureType.NONE:
             return "." if t.feature in _NON_BLOCKING_RESOURCES else "x"
+        if t.feature in (FeatureType.OAK_TREE, FeatureType.PINE_TREE):
+            return "T"
+        if t.feature is FeatureType.BOULDER:
+            return "O"
         if not t.walkable:
             return "#"
         if t.terrain is TerrainType.DIRT_PATH:
             return "="
+        if t.terrain is TerrainType.ROCKY_GROUND:
+            return "r"
+        if t.terrain is TerrainType.SHORE:
+            return "n"
         return "."
 
     def build_observation(self, agent_id: str | None = None) -> dict[str, Any]:
@@ -826,6 +1167,7 @@ class SimulationEngine:
         env = self.current_environment(ag.agent_id)
         r = env.vision_radius
         struct_at = {(s.x, s.y): s for s in self._active_structures()}
+        sight_blockers = self._sight_blocking_structures()
         other_pos = {(o.x, o.y): o for o in self.agents.values() if o.agent_id != ag.agent_id and o.alive}
 
         nearby_agents: list[dict[str, Any]] = []
@@ -838,7 +1180,9 @@ class SimulationEngine:
                 if dx * dx + dy * dy > r * r:
                     continue
                 nx, ny = ag.x + dx, ag.y + dy
-                if not self.world.in_bounds(nx, ny) or not _has_line_of_sight(self.world, ag.x, ag.y, nx, ny):
+                if not self.world.in_bounds(nx, ny) or not _has_line_of_sight(
+                    self.world, ag.x, ag.y, nx, ny, sight_blockers
+                ):
                     continue
                 if (nx, ny) in other_pos:
                     o = other_pos[(nx, ny)]
@@ -849,7 +1193,7 @@ class SimulationEngine:
                         "last_action": o.last_action or "idle",
                     }
                     if self.include_other_inventory:
-                        agent_entry["carrying"] = {"wood": o.wood, "stone": o.stone, "seeds": o.seeds}
+                        agent_entry["carrying"] = dict(sorted((k, v) for k, v in o.inventory.items() if v > 0))
                     nearby_agents.append(agent_entry)
                 if (nx, ny) in struct_at:
                     sd = struct_at[(nx, ny)].to_dict(self.world.world_time_s)
@@ -881,7 +1225,7 @@ class SimulationEngine:
                     "in_bounds": True,
                     "terrain": t.terrain.value,
                     "feature": feat,
-                    "walkable": t.walkable,
+                    "walkable": self._is_tile_walkable(nx, ny),
                     "hazard": t.hazard_damage > 0.0,
                     "resource_remaining": self._resource_left(t),
                     "depleted": depleted,
@@ -902,7 +1246,9 @@ class SimulationEngine:
                 if not self.world.in_bounds(nx, ny):
                     row_chars.append("X")
                     continue
-                if dx * dx + dy * dy > r * r or not _has_line_of_sight(self.world, ag.x, ag.y, nx, ny):
+                if dx * dx + dy * dy > r * r or not _has_line_of_sight(
+                    self.world, ag.x, ag.y, nx, ny, sight_blockers
+                ):
                     row_chars.append("?")
                     continue
                 row_chars.append(self._tile_map_char(nx, ny, other_pos, struct_at))
@@ -916,7 +1262,7 @@ class SimulationEngine:
         obs: dict[str, Any] = {
             "environment": env.to_dict(),
             "world_size": {"width": self.world.width, "height": self.world.height},
-            "self": ag.to_dict(),
+            "self": ag.to_dict(self.registry, compact=self.compact_obs),
             "local_map": local_map,
             "current_tile": {
                 "terrain": current_tile.terrain.value,
@@ -933,12 +1279,14 @@ class SimulationEngine:
             "nearby_crops": nearby_crops,
             "nearby_ground_items": nearby_ground_items,
             "heard_messages": heard,
-            "valid_actions": [a.value for a in ActionType],
         }
-        if self.include_legend:
+        if not self.compact_obs or not self.include_possible_actions:
+            obs["valid_actions"] = [a.value for a in ActionType]
+        if self.include_legend and not self.compact_obs:
             obs["local_map_legend"] = (
-                "@=you A=other_agent .=walkable ==path ~=water B=berries C=ripe_crop c=sprout "
-                "H=shelter F=campfire !=thorn w=wood s=stone *=items x=depleted_obstacle #=obstacle ?=occluded X=edge"
+                "@=you A=other_agent .=ground ==path ~=water T=tree O=boulder B=berries b=bush "
+                "v=wildflowers n=shore r=rocky w=log s=stone C=ripe_crop c=sprout "
+                "H=shelter F=campfire W=windbreak P=cache_pit M=marker !=thorn *=items x=depleted ?=occluded X=edge"
             )
         if self.include_possible_actions:
             obs["possible_actions"] = self.possible_actions(ag, env)
@@ -960,6 +1308,16 @@ class SimulationEngine:
                 continue
             om = self.metrics[oid]
             o_env = self.current_environment(oid)
+            # Tick portable torch burnout.
+            if o.get_item("torch") > 0 and dt_world > 0.0:
+                if o.torch_burn_s <= 0.0:
+                    o.torch_burn_s = float(self.registry.item_prop("torch", "duration_s", 14400.0))
+                o.torch_burn_s = max(0.0, o.torch_burn_s - dt_world)
+                if o.torch_burn_s <= 0.0:
+                    o.remove_item("torch", 1)
+                    om.torches_burned_out += 1
+                    if o.get_item("torch") > 0:
+                        o.torch_burn_s = float(self.registry.item_prop("torch", "duration_s", 14400.0))
             was_alive = o.alive
             if oid == acting_id:
                 self._apply_metabolism_and_climate(
@@ -974,6 +1332,109 @@ class SimulationEngine:
                 passive_deaths.append({"agent_id": oid, "name": o.name, "cause": om.cause_of_death})
         return passive_deaths
 
+    def _do_build(
+        self,
+        kind: str,
+        ag: AgentState,
+        m: EvalMetrics,
+        *,
+        note: str = "",
+    ) -> tuple[bool, str, float, float]:
+        spec = self.registry.structure(kind)
+        if spec is None:
+            return False, f"failed_unknown_structure:{kind or 'none'}", 300.0, 1.0
+        base_dt = float(spec.get("time_s", 600.0))
+        exertion = float(spec.get("energy", 4.0))
+        cur = self.world.tile_at(ag.x, ag.y)
+        if not cur.walkable:
+            return False, f"failed_unsuitable_terrain_{cur.terrain.value}", base_dt, exertion
+        cost = spec.get("cost") or {}
+        if not self._can_afford(ag, cost):
+            cost_str = "_".join(f"{v}{k}" for k, v in cost.items())
+            return False, f"failed_need_{cost_str}", base_dt, exertion
+        if (ag.x, ag.y) in self.crops:
+            return False, "failed_crop_here", base_dt, exertion
+        if any(s.x == ag.x and s.y == ag.y for s in self._active_structures()):
+            return False, "failed_structure_already_here", base_dt, exertion
+
+        for k, v in cost.items():
+            ag.remove_item(k, int(v))
+        dur = spec.get("duration_s")
+        expires = self.world.world_time_s + float(dur) if dur is not None else None
+        max_dur = spec.get("max_durability")
+        init_dur = float(max_dur) if max_dur is not None else None
+        clean_note = " ".join(str(note).split()).strip()[:160] if spec.get("is_marker") else ""
+        self.structures.append(
+            Structure(kind, ag.x, ag.y, ag.name, expires_at_s=expires, note=clean_note, durability=init_dur)
+        )
+        m.structures_built += 1
+        if kind == "shelter":
+            m.shelters_built += 1
+        elif kind == "campfire":
+            m.fires_built += 1
+        elif spec.get("is_marker"):
+            m.markers_placed += 1
+        dur_tag = f"_{int(round(float(dur) / SECONDS_PER_HOUR))}h" if dur is not None else ""
+        return True, f"built_{kind}_at_({ag.x},{ag.y}){dur_tag}", base_dt, exertion
+
+    def _gather_from_tile(
+        self,
+        ag: AgentState,
+        m: EvalMetrics,
+        tile: Tile,
+        preferred_item: str,
+        depleted_resources: list[tuple[int, int]],
+    ) -> tuple[bool, str, float, tuple[int, int] | None]:
+        pos = (tile.x, tile.y)
+        eff_cap = ag.effective_max_carry(self.registry)
+        if self.ground_items.get(pos):
+            picked = self._pop_ground_item(tile.x, tile.y, preferred=preferred_item)
+            if picked is not None:
+                ag.add_item(picked, 1)
+                self._record_gathered_metric(m, picked, 1)
+                return True, f"picked_up_1_{picked}_from_ground_({tile.x},{tile.y})", 4.0, None
+
+        opts = self._tile_gather_options(tile)
+        if not opts:
+            return False, "failed_no_gatherable", 4.5, None
+        chosen_item = preferred_item if any(it == preferred_item for it, _ in opts) else opts[0][0]
+        bonus, energy_mult, used_tool = self._gather_tool_bonus(ag, chosen_item)
+        tool_tag = ""
+        if used_tool is not None and used_tool in ag.item_durability:
+            ag.item_durability[used_tool] -= 1
+            if ag.item_durability[used_tool] <= 0:
+                ag.remove_item(used_tool, 1)
+                m.tools_broken += 1
+                if ag.get_item(used_tool) > 0:
+                    ag.item_durability[used_tool] = int(self.registry.item_prop(used_tool, "max_uses", 12))
+                else:
+                    del ag.item_durability[used_tool]
+                tool_tag = f"|tool_broke_{used_tool}"
+        rem_before = opts[0][1]
+        rem_after = rem_before - 1
+        self.resource_remaining[pos] = rem_after
+        depleted_bush: tuple[int, int] | None = None
+        if rem_after == 0:
+            if tile.feature is FeatureType.BERRY_BUSH:
+                depleted_bush = pos
+                self.depleted_bushes.add(pos)
+                m.berry_bushes_harvested += 1
+                if self._living_bushes_near(tile.x, tile.y, radius=4) == 0:
+                    m.clusters_driven_extinct += 1
+            elif tile.feature is not FeatureType.NONE:
+                self.depleted_resources.add(pos)
+                depleted_resources.append(pos)
+        gain = min(1 + bonus, max(1, eff_cap - ag.carried_total))
+        ag.add_item(chosen_item, gain)
+        self._record_gathered_metric(m, chosen_item, gain)
+        src_name = tile.feature.value if tile.feature is not FeatureType.NONE else tile.terrain.value
+        return (
+            True,
+            f"gathered_{gain}_{chosen_item}_from_{src_name}_({rem_after}_left){tool_tag}",
+            4.5 * energy_mult,
+            depleted_bush,
+        )
+
     def step(
         self,
         action_name: str,
@@ -983,6 +1444,8 @@ class SimulationEngine:
         say: str = "",
         target: str = "",
         item: str = "",
+        structure: str = "",
+        note: str = "",
         memory: str | None = None,
     ) -> StepResult:
         ag = self.get_agent(agent_id)
@@ -1001,7 +1464,7 @@ class SimulationEngine:
                 say="",
                 success=False,
                 outcome="agent_deceased",
-                agent_after=ag.to_dict(),
+                agent_after=ag.to_dict(self.registry),
                 environment=env_before.to_dict(),
                 metrics=m.to_dict(),
                 crops=[c.to_dict() for c in self.crops.values()],
@@ -1043,6 +1506,7 @@ class SimulationEngine:
         is_rest = False
         depleted_bush: tuple[int, int] | None = None
         depleted_resources: list[tuple[int, int]] = []
+        eff_cap = ag.effective_max_carry(self.registry)
 
         try:
             action = ActionType(action_name)
@@ -1050,6 +1514,8 @@ class SimulationEngine:
             ag.consecutive_rests = 0
             m.invalid_actions += 1
             outcome = f"invalid_action:{action_name}"
+            if say_suppressed:
+                outcome = f"{outcome}|say_suppressed_alone"
             dt_world = base_dt_s / alive_count
             self.world.world_time_s += dt_world
             passive_deaths = self._apply_world_metabolism(
@@ -1067,7 +1533,7 @@ class SimulationEngine:
                 say=clean_say,
                 success=False,
                 outcome=outcome,
-                agent_after=ag.to_dict(),
+                agent_after=ag.to_dict(self.registry),
                 environment=env_after.to_dict(),
                 metrics=m.to_dict(),
                 crops=[c.to_dict() for c in self.crops.values()],
@@ -1086,33 +1552,40 @@ class SimulationEngine:
             if not self.world.in_bounds(nx, ny):
                 m.blocked_moves += 1
                 outcome = "blocked_by_world_boundary"
-            else:
+            elif self._is_tile_walkable(nx, ny):
                 dest = self.world.tile_at(nx, ny)
-                if dest.walkable:
-                    cost = dest.move_cost or 1.0
-                    weather_mult = (
-                        1.15
-                        if env_before.weather in (WeatherType.RAIN, WeatherType.STORM, WeatherType.SNOW)
-                        and not self._near_shelter(ag.x, ag.y)
-                        else 1.0
-                    )
-                    base_dt_s = 300.0 * cost * weather_mult
-                    exertion_energy = 2.2 * cost * weather_mult
-                    ag.x, ag.y = nx, ny
-                    m.distance_traveled += 1
-                    self.visited_tiles[ag.agent_id].add((nx, ny))
-                    m.unique_tiles_visited = len(self.visited_tiles[ag.agent_id])
-                    success = True
-                    if dest.hazard_damage > 0.0:
-                        hazard_damage = dest.hazard_damage
-                        m.hazard_injuries += 1
-                        outcome = f"moved_to_({nx},{ny})_injured_by_{dest.feature.value}"
-                    else:
-                        outcome = f"moved_to_({nx},{ny})_{dest.terrain.value}"
+                cost = dest.move_cost or 1.0
+                weather_mult = (
+                    1.15
+                    if env_before.weather in (WeatherType.RAIN, WeatherType.STORM, WeatherType.SNOW)
+                    and not self._near_shelter(ag.x, ag.y)
+                    else 1.0
+                )
+                base_dt_s = 300.0 * cost * weather_mult
+                exertion_energy = 2.2 * cost * weather_mult
+                ag.x, ag.y = nx, ny
+                m.distance_traveled += 1
+                self.visited_tiles[ag.agent_id].add((nx, ny))
+                m.unique_tiles_visited = len(self.visited_tiles[ag.agent_id])
+                success = True
+                if dest.hazard_damage > 0.0:
+                    hazard_damage = dest.hazard_damage
+                    m.hazard_injuries += 1
+                    outcome = f"moved_to_({nx},{ny})_injured_by_{dest.feature.value}"
                 else:
-                    m.blocked_moves += 1
-                    blocker = dest.feature.value if dest.feature is not FeatureType.NONE else dest.terrain.value
-                    outcome = f"blocked_by_{blocker}"
+                    outcome = f"moved_to_({nx},{ny})_{dest.terrain.value}"
+            else:
+                m.blocked_moves += 1
+                dest = self.world.tile_at(nx, ny)
+                blocker = next(
+                    (
+                        s.kind
+                        for s in self._active_structures()
+                        if s.x == nx and s.y == ny and bool(self.registry.structure_prop(s.kind, "solid", False))
+                    ),
+                    dest.feature.value if dest.feature is not FeatureType.NONE else dest.terrain.value,
+                )
+                outcome = f"blocked_by_{blocker}"
 
         elif action is ActionType.EAT:
             base_dt_s = 300.0
@@ -1146,8 +1619,8 @@ class SimulationEngine:
                 else:
                     del self.crops[(ripe_crop.x, ripe_crop.y)]
                     m.crops_harvested += 1
-                    if ag.carried_total < ag.max_carry:
-                        ag.seeds += min(2, ag.max_carry - ag.carried_total)
+                    if ag.carried_total < eff_cap:
+                        ag.add_item("seeds", min(2, eff_cap - ag.carried_total))
                     ag.food = min(100.0, ag.food + 40.0)
                     ag.water = min(100.0, ag.water + 8.0)
                     outcome = f"ate_crop_at_({ripe_crop.x},{ripe_crop.y})_+40_food"
@@ -1163,8 +1636,8 @@ class SimulationEngine:
                     m.berry_bushes_harvested += 1
                     if self._living_bushes_near(bush.x, bush.y, radius=4) == 0:
                         m.clusters_driven_extinct += 1
-                    if ag.carried_total < ag.max_carry:
-                        ag.seeds += 1
+                    if ag.carried_total < eff_cap:
+                        ag.add_item("seeds", 1)
                     ag.food = min(100.0, ag.food + 32.0)
                     ag.water = min(100.0, ag.water + 6.0)
                     outcome = f"ate_berries_from_({bush.x},{bush.y})_+32_food"
@@ -1221,60 +1694,29 @@ class SimulationEngine:
             base_dt_s = 480.0
             exertion_energy = 4.5
             clean_item = item.strip().lower()
-            if ag.carried_total >= ag.max_carry:
-                outcome = f"failed_carry_capacity_full_({ag.max_carry})"
+            if ag.carried_total >= eff_cap:
+                outcome = f"failed_carry_capacity_full_({eff_cap})"
             elif clean_dir:
                 tgt = self._resolve_target_tile(ag, clean_dir)
                 if tgt is None:
                     outcome = f"failed_invalid_dir:{clean_dir}"
-                elif self.ground_items.get((tgt.x, tgt.y)):
-                    picked = self._pop_ground_item(tgt.x, tgt.y, preferred=clean_item)
-                    if picked is None:
-                        outcome = f"failed_no_gatherable_at_{clean_dir}"
-                    else:
-                        setattr(ag, picked, getattr(ag, picked) + 1)
-                        setattr(m, f"{picked}_gathered", getattr(m, f"{picked}_gathered") + 1)
-                        success = True
-                        outcome = f"picked_up_1_{picked}_from_ground_({tgt.x},{tgt.y})"
-                elif self._resource_left(tgt) > 0:
-                    res_kind, _ = _RESOURCE_INITIAL_YIELD[tgt.feature]
-                    rem = self._resource_left(tgt) - 1
-                    self.resource_remaining[(tgt.x, tgt.y)] = rem
-                    if rem == 0:
-                        self.depleted_resources.add((tgt.x, tgt.y))
-                        depleted_resources.append((tgt.x, tgt.y))
-                    setattr(ag, res_kind, getattr(ag, res_kind) + 1)
-                    setattr(m, f"{res_kind}_gathered", getattr(m, f"{res_kind}_gathered") + 1)
-                    success = True
-                    outcome = f"gathered_1_{res_kind}_from_{tgt.feature.value}_({rem}_left)"
                 else:
-                    outcome = f"failed_no_gatherable_at_{clean_dir}"
+                    ok_g, out_g, ex_g, db_g = self._gather_from_tile(ag, m, tgt, clean_item, depleted_resources)
+                    success = ok_g
+                    outcome = out_g if ok_g else f"failed_no_gatherable_at_{clean_dir}"
+                    exertion_energy = ex_g
+                    depleted_bush = db_g
             else:
                 candidates = self._gather_candidates(ag)
                 if not candidates:
                     outcome = "failed_no_adjacent_wood_stone_or_seeds"
                 else:
-                    _, src, source_kind = candidates[0]
-                    if source_kind == "ground_item":
-                        picked = self._pop_ground_item(src.x, src.y, preferred=clean_item)
-                        if picked is None:
-                            outcome = "failed_no_adjacent_wood_stone_or_seeds"
-                        else:
-                            setattr(ag, picked, getattr(ag, picked) + 1)
-                            setattr(m, f"{picked}_gathered", getattr(m, f"{picked}_gathered") + 1)
-                            success = True
-                            outcome = f"picked_up_1_{picked}_from_ground_({src.x},{src.y})"
-                    else:
-                        res_kind, _ = _RESOURCE_INITIAL_YIELD[src.feature]
-                        rem = self._resource_left(src) - 1
-                        self.resource_remaining[(src.x, src.y)] = rem
-                        if rem == 0:
-                            self.depleted_resources.add((src.x, src.y))
-                            depleted_resources.append((src.x, src.y))
-                        setattr(ag, res_kind, getattr(ag, res_kind) + 1)
-                        setattr(m, f"{res_kind}_gathered", getattr(m, f"{res_kind}_gathered") + 1)
-                        success = True
-                        outcome = f"gathered_1_{res_kind}_from_{src.feature.value}_({rem}_left)"
+                    chosen = next((c for c in candidates if clean_item and c[3] == clean_item), candidates[0])
+                    ok_g, out_g, ex_g, db_g = self._gather_from_tile(ag, m, chosen[1], chosen[3], depleted_resources)
+                    success = ok_g
+                    outcome = out_g
+                    exertion_energy = ex_g
+                    depleted_bush = db_g
 
         elif action is ActionType.DROP:
             base_dt_s = 120.0
@@ -1282,18 +1724,81 @@ class SimulationEngine:
             clean_item = item.strip().lower()
             drop_dir = clean_dir or "here"
             tgt = self._resolve_target_tile(ag, drop_dir)
-            if clean_item not in _VALID_ITEMS:
+            if self.registry.item(clean_item) is None:
                 outcome = f"failed_invalid_drop_item:{clean_item or 'none'}"
-            elif getattr(ag, clean_item) <= 0:
+            elif ag.get_item(clean_item) <= 0:
                 outcome = f"failed_no_{clean_item}_to_drop"
-            elif tgt is None or not tgt.walkable:
+            elif tgt is None or not self._is_tile_walkable(tgt.x, tgt.y):
                 outcome = f"failed_cannot_drop_at_{drop_dir}"
             else:
-                setattr(ag, clean_item, getattr(ag, clean_item) - 1)
+                ag.remove_item(clean_item, 1)
                 self._add_ground_item(tgt.x, tgt.y, clean_item, 1)
                 m.items_dropped += 1
                 success = True
                 outcome = f"dropped_1_{clean_item}_at_({tgt.x},{tgt.y})"
+
+        elif action is ActionType.CRAFT:
+            recipe = self.registry.find_recipe(item)
+            if recipe is None:
+                outcome = f"failed_unknown_recipe:{item or 'none'}"
+            else:
+                base_dt_s = float(recipe.get("time_s", 300.0))
+                exertion_energy = float(recipe.get("energy", 2.0))
+                req = recipe.get("requires_nearby")
+                inputs = recipe.get("inputs") or {}
+                if not self._has_requirement_nearby(ag, req):
+                    outcome = f"failed_requires_nearby_{req}"
+                elif not self._can_afford(ag, inputs):
+                    outcome = f"failed_missing_inputs_for_{recipe['id']}"
+                else:
+                    for k, v in inputs.items():
+                        ag.remove_item(k, int(v))
+                    for k, v in (recipe.get("outputs") or {}).items():
+                        ag.add_item(k, int(v))
+                    m.items_crafted += 1
+                    success = True
+                    outcome = f"crafted_{recipe['id']}"
+
+        elif action is ActionType.USE:
+            clean_item = item.strip().lower()
+            spec = self.registry.item(clean_item)
+            base_dt_s = 180.0
+            exertion_energy = 0.4
+            if spec is None or ag.get_item(clean_item) <= 0:
+                outcome = f"failed_missing_item:{clean_item or 'none'}"
+            elif spec.get("fuel_s") and self._nearby_structure_with_prop(ag, "accepts_fuel", max_dist=3) is not None:
+                fire = self._nearby_structure_with_prop(ag, "accepts_fuel", max_dist=3)
+                assert fire is not None
+                ag.remove_item(clean_item, 1)
+                add_s = float(spec["fuel_s"])
+                fire.expires_at_s = max(self.world.world_time_s, fire.expires_at_s or self.world.world_time_s) + add_s
+                m.fires_refueled += 1
+                success = True
+                outcome = f"refueled_{fire.kind}_+{add_s / SECONDS_PER_HOUR:.1f}h"
+            elif spec.get("food") or spec.get("water") or spec.get("health"):
+                food_gain = float(spec.get("food", 0.0))
+                water_gain = float(spec.get("water", 0.0))
+                hp_gain = float(spec.get("health", 0.0))
+                if food_gain > 0.0 and ag.food > 90.0 and hp_gain <= 0.0:
+                    ag.energy = max(0.0, ag.energy - 4.0)
+                    m.oversatiation_events += 1
+                    outcome = f"oversatiated_{clean_item}_not_consumed_-4_energy"
+                else:
+                    ag.remove_item(clean_item, 1)
+                    ret_item = spec.get("returns_item")
+                    if ret_item:
+                        ag.add_item(str(ret_item), 1)
+                    if food_gain > 0.0:
+                        ag.food = min(100.0, ag.food + food_gain)
+                    if water_gain > 0.0:
+                        ag.water = min(100.0, ag.water + water_gain)
+                    if hp_gain > 0.0:
+                        ag.health = min(100.0, ag.health + hp_gain)
+                    m.items_used += 1
+                    success = True
+                    outcome = f"used_{clean_item}"
+            else:
+                outcome = f"failed_not_usable:{clean_item}"
 
         elif action is ActionType.PLANT:
             base_dt_s = 420.0
@@ -1316,47 +1821,124 @@ class SimulationEngine:
                 success = True
                 outcome = f"planted_crop_at_({ag.x},{ag.y})"
 
+        elif action is ActionType.BUILD:
+            kind = (structure or item).strip().lower()
+            success, outcome, base_dt_s, exertion_energy = self._do_build(kind, ag, m, note=note)
+
         elif action is ActionType.BUILD_SHELTER:
-            base_dt_s = 900.0
-            exertion_energy = 7.0
-            cur = self.world.tile_at(ag.x, ag.y)
-            if not cur.walkable:
-                outcome = f"failed_unsuitable_terrain_{cur.terrain.value}"
-            elif ag.wood < SHELTER_WOOD_COST or ag.stone < SHELTER_STONE_COST:
-                outcome = f"failed_need_{SHELTER_WOOD_COST}wood_{SHELTER_STONE_COST}stone"
-            elif (ag.x, ag.y) in self.crops:
-                outcome = "failed_crop_here"
-            elif any(s.x == ag.x and s.y == ag.y for s in self._active_structures()):
-                outcome = "failed_structure_already_here"
-            else:
-                ag.wood -= SHELTER_WOOD_COST
-                ag.stone -= SHELTER_STONE_COST
-                self.structures.append(Structure("shelter", ag.x, ag.y, ag.name))
-                m.shelters_built += 1
-                success = True
-                outcome = f"built_shelter_at_({ag.x},{ag.y})"
+            success, outcome, base_dt_s, exertion_energy = self._do_build("shelter", ag, m)
 
         elif action is ActionType.BUILD_FIRE:
-            base_dt_s = 600.0
-            exertion_energy = 4.0
-            cur = self.world.tile_at(ag.x, ag.y)
-            if not cur.walkable:
-                outcome = f"failed_unsuitable_terrain_{cur.terrain.value}"
-            elif ag.wood < FIRE_WOOD_COST or ag.stone < FIRE_STONE_COST:
-                outcome = f"failed_need_{FIRE_WOOD_COST}wood_{FIRE_STONE_COST}stone"
-            elif (ag.x, ag.y) in self.crops:
-                outcome = "failed_crop_here"
-            elif any(s.x == ag.x and s.y == ag.y for s in self._active_structures()):
-                outcome = "failed_structure_already_here"
+            success, outcome, base_dt_s, exertion_energy = self._do_build("campfire", ag, m)
+
+        elif action is ActionType.DISMANTLE:
+            base_dt_s = 300.0
+            exertion_energy = 3.0
+            d_dir = clean_dir or "here"
+            tgt = self._resolve_target_tile(ag, d_dir)
+            if tgt is None:
+                outcome = f"failed_invalid_dir:{d_dir}"
             else:
-                ag.wood -= FIRE_WOOD_COST
-                ag.stone -= FIRE_STONE_COST
-                self.structures.append(
-                    Structure("campfire", ag.x, ag.y, ag.name, expires_at_s=self.world.world_time_s + FIRE_DURATION_S)
+                st = next(
+                    (
+                        s
+                        for s in self._active_structures()
+                        if s.x == tgt.x and s.y == tgt.y and s.kind in ("windbreak", "marker", "cache_pit", "shelter")
+                    ),
+                    None,
                 )
-                m.fires_built += 1
+                if st is not None:
+                    self.structures.remove(st)
+                    # Return stored items onto the ground so nothing is lost.
+                    for k, v in st.storage.items():
+                        if v > 0:
+                            self._add_ground_item(tgt.x, tgt.y, k, v)
+                    cost = self.registry.structure_prop(st.kind, "cost") or {}
+                    refund_item = next(iter(cost), None)
+                    if refund_item is not None and ag.carried_total < eff_cap:
+                        ag.add_item(refund_item, 1)
+                    m.structures_dismantled += 1
+                    success = True
+                    outcome = f"dismantled_{st.kind}_at_({tgt.x},{tgt.y})"
+                elif (tgt.x, tgt.y) in self.depleted_resources and tgt.feature not in _NON_BLOCKING_RESOURCES:
+                    self.world.tiles[tgt.y][tgt.x] = Tile(
+                        x=tgt.x,
+                        y=tgt.y,
+                        terrain=tgt.terrain,
+                        elevation=tgt.elevation,
+                        moisture=tgt.moisture,
+                        feature=FeatureType.NONE,
+                        variant=tgt.variant,
+                    )
+                    self.depleted_resources.discard((tgt.x, tgt.y))
+                    m.structures_dismantled += 1
+                    success = True
+                    outcome = f"cleared_depleted_{tgt.feature.value}_at_({tgt.x},{tgt.y})"
+                else:
+                    outcome = f"failed_nothing_to_dismantle_at_{d_dir}"
+
+        elif action is ActionType.REPAIR:
+            base_dt_s = 360.0
+            exertion_energy = 3.0
+            d_dir = clean_dir or "here"
+            tgt = self._resolve_target_tile(ag, d_dir)
+            if tgt is None:
+                outcome = f"failed_invalid_dir:{d_dir}"
+            else:
+                st = next(
+                    (s for s in self._active_structures() if s.x == tgt.x and s.y == tgt.y and s.durability is not None),
+                    None,
+                )
+                if st is None:
+                    outcome = f"failed_no_repairable_structure_at_{d_dir}"
+                else:
+                    rc = self.registry.structure_prop(st.kind, "repair_cost") or {}
+                    if not self._can_afford(ag, rc):
+                        outcome = f"failed_missing_repair_materials_for_{st.kind}"
+                    else:
+                        for k, v in rc.items():
+                            ag.remove_item(k, int(v))
+                        max_d = float(self.registry.structure_prop(st.kind, "max_durability", 100.0))
+                        st.durability = min(max_d, (st.durability or 0.0) + 40.0)
+                        m.structures_repaired += 1
+                        success = True
+                        outcome = f"repaired_{st.kind}_to_{st.durability:.0f}pct"
+
+        elif action is ActionType.STASH:
+            base_dt_s = 180.0
+            exertion_energy = 0.4
+            clean_item = item.strip().lower()
+            pit = self._nearby_structure_with_prop(ag, "is_storage", max_dist=1)
+            if pit is None:
+                outcome = "failed_no_nearby_cache_pit"
+            elif ag.get_item(clean_item) <= 0:
+                outcome = f"failed_no_{clean_item or 'item'}_to_stash"
+            else:
+                ag.remove_item(clean_item, 1)
+                pit.storage[clean_item] = pit.storage.get(clean_item, 0) + 1
+                m.items_stashed += 1
                 success = True
-                outcome = f"built_campfire_at_({ag.x},{ag.y})_8h"
+                outcome = f"stashed_1_{clean_item}_at_({pit.x},{pit.y})"
+
+        elif action is ActionType.TAKE:
+            base_dt_s = 180.0
+            exertion_energy = 0.4
+            clean_item = item.strip().lower()
+            pit = self._nearby_structure_with_prop(ag, "is_storage", max_dist=1)
+            if pit is None:
+                outcome = "failed_no_nearby_cache_pit"
+            elif ag.carried_total >= eff_cap:
+                outcome = f"failed_carry_capacity_full_({eff_cap})"
+            elif pit.storage.get(clean_item, 0) <= 0:
+                outcome = f"failed_no_{clean_item or 'item'}_in_cache_pit"
+            else:
+                pit.storage[clean_item] -= 1
+                if pit.storage[clean_item] <= 0:
+                    del pit.storage[clean_item]
+                ag.add_item(clean_item, 1)
+                m.items_taken += 1
+                success = True
+                outcome = f"took_1_{clean_item}_from_({pit.x},{pit.y})"
 
         elif action is ActionType.GIVE:
             base_dt_s = 180.0
@@ -1372,19 +1954,19 @@ class SimulationEngine:
                 ),
                 None,
             )
-            if clean_item not in _VALID_ITEMS:
+            if self.registry.item(clean_item) is None:
                 outcome = f"failed_invalid_give_item:{clean_item or 'none'}"
             elif recipient is None:
                 outcome = f"failed_unknown_recipient:{target or 'none'}"
             elif (recipient.x - ag.x) ** 2 + (recipient.y - ag.y) ** 2 > GIVE_RADIUS * GIVE_RADIUS:
                 outcome = f"failed_{recipient.name}_out_of_give_range"
-            elif getattr(ag, clean_item) <= 0:
+            elif ag.get_item(clean_item) <= 0:
                 outcome = f"failed_no_{clean_item}_to_give"
-            elif recipient.carried_total >= recipient.max_carry:
+            elif recipient.carried_total >= recipient.effective_max_carry(self.registry):
                 outcome = f"failed_{recipient.name}_carry_full"
             else:
-                setattr(ag, clean_item, getattr(ag, clean_item) - 1)
-                setattr(recipient, clean_item, getattr(recipient, clean_item) + 1)
+                ag.remove_item(clean_item, 1)
+                recipient.add_item(clean_item, 1)
                 m.items_given += 1
                 success = True
                 outcome = f"gave_1_{clean_item}_to_{recipient.name}"
@@ -1411,7 +1993,7 @@ class SimulationEngine:
             say=clean_say,
             success=success,
             outcome=outcome,
-            agent_after=ag.to_dict(),
+            agent_after=ag.to_dict(self.registry),
             environment=env_after.to_dict(),
             metrics=m.to_dict(),
             crops=[c.to_dict() for c in self.crops.values()],

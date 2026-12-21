@@ -1,0 +1,78 @@
+[
+  {
+    "id": "cord",
+    "inputs": { "fiber": 2 },
+    "outputs": { "cord": 1 },
+    "time_s": 300,
+    "energy": 1.5,
+    "description": "twist 2 fiber into 1 cord"
+  },
+  {
+    "id": "bundle",
+    "inputs": { "fiber": 2, "cord": 1 },
+    "outputs": { "bundle": 1 },
+    "time_s": 480,
+    "energy": 2.5,
+    "description": "weave 2 fiber + 1 cord into a carry bundle (+12 capacity)"
+  },
+  {
+    "id": "sharp_flint",
+    "inputs": { "flint": 1, "stone": 1 },
+    "outputs": { "sharp_flint": 1, "stone": 1 },
+    "time_s": 420,
+    "energy": 3.0,
+    "description": "knap flint against a stone to shape a sharp edge (stone kept)"
+  },
+  {
+    "id": "digging_stick",
+    "inputs": { "wood": 1, "sharp_flint": 1, "cord": 1 },
+    "outputs": { "digging_stick": 1, "sharp_flint": 1 },
+    "time_s": 480,
+    "energy": 3.0,
+    "description": "bind wood with cord using sharp flint (sharp_flint kept)"
+  },
+  {
+    "id": "torch",
+    "inputs": { "wood": 1, "cord": 1 },
+    "requires_nearby": "campfire",
+    "outputs": { "torch": 1 },
+    "time_s": 240,
+    "energy": 1.0,
+    "description": "bind wood + cord and light at a campfire"
+  },
+  {
+    "id": "roasted_berries",
+    "inputs": { "berries": 1 },
+    "requires_nearby": "campfire",
+    "outputs": { "roasted_berries": 1 },
+    "time_s": 240,
+    "energy": 0.6,
+    "description": "roast raw berries beside a campfire"
+  },
+  {
+    "id": "clay_pot",
+    "inputs": { "clay": 2 },
+    "requires_nearby": "campfire",
+    "outputs": { "clay_pot": 1 },
+    "time_s": 600,
+    "energy": 2.5,
+    "description": "shape 2 clay and fire beside a campfire"
+  },
+  {
+    "id": "filled_pot",
+    "inputs": { "clay_pot": 1 },
+    "requires_nearby": "water",
+    "outputs": { "filled_pot": 1 },
+    "time_s": 180,
+    "energy": 0.5,
+    "description": "fill an empty clay pot beside water"
+  },
+  {
+    "id": "poultice",
+    "inputs": { "herb": 1, "berries": 1 },
+    "outputs": { "poultice": 1 },
+    "time_s": 240,
+    "energy": 1.0,
+    "description": "crush herb and berries into a healing salve"
+  }
+]

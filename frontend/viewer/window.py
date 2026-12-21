@@ -454,6 +454,10 @@ def _draw_ground_items(
             offset += 6
         if bag.get("seeds", 0) > 0:
             pygame.draw.circle(screen, (238, 214, 112), (cx + int(offset * zoom), cy + 2), max(2, int(3 * zoom)))
+            offset += 6
+        extra_keys = [k for k, v in bag.items() if v > 0 and k not in ("wood", "stone", "seeds")]
+        if extra_keys:
+            pygame.draw.circle(screen, (156, 214, 178), (cx + int(offset * zoom), cy + 2), max(2, int(3 * zoom)))
 
 
 def reconstruct_replay_state(
@@ -621,6 +625,11 @@ def _draw_crops_and_structures(
             dw = max(3, int(6 * zoom))
             dh = max(4, int(9 * zoom))
             pygame.draw.rect(screen, (52, 34, 22), (sx - dw // 2, sy + h // 2 - dh, dw, dh))
+            dur_pct = st.get("durability_pct")
+            if dur_pct is not None and dur_pct < 99.0:
+                bw = w
+                pygame.draw.rect(screen, (36, 40, 36), (sx - bw // 2, sy - h // 2 - int(15 * zoom), bw, 3))
+                pygame.draw.rect(screen, (226, 178, 86), (sx - bw // 2, sy - h // 2 - int(15 * zoom), max(2, int(bw * dur_pct / 100.0)), 3))
         elif kind == "campfire":
             glow_r = max(12, int(3.0 * TILE_SIZE * zoom))
             flicker = int(8 * math.sin(now_ms * 0.012 + st["x"]))
@@ -642,6 +651,28 @@ def _draw_crops_and_structures(
                 (255, 224, 96),
                 [(sx, sy - int(flame_h * 0.65)), (sx + max(2, flame_w // 2), sy + 1), (sx - max(2, flame_w // 2), sy + 1)],
             )
+        elif kind == "windbreak":
+            w = max(10, int(28 * zoom))
+            h = max(10, int(22 * zoom))
+            pygame.draw.rect(screen, (112, 82, 50), (sx - w // 2, sy - h // 2, w, h), border_radius=max(2, int(3 * zoom)))
+            pygame.draw.rect(screen, (72, 50, 30), (sx - w // 2, sy - h // 2, w, h), max(1, int(1.5 * zoom)), border_radius=max(2, int(3 * zoom)))
+            for off in (-6, 0, 6):
+                pygame.draw.line(screen, (142, 108, 66), (sx + int(off * zoom), sy - h // 2 + 2), (sx + int(off * zoom), sy + h // 2 - 2), 1)
+            dur_pct = st.get("durability_pct")
+            if dur_pct is not None and dur_pct < 99.0:
+                pygame.draw.rect(screen, (36, 40, 36), (sx - w // 2, sy - h // 2 - 5, w, 3))
+                pygame.draw.rect(screen, (226, 178, 86), (sx - w // 2, sy - h // 2 - 5, max(2, int(w * dur_pct / 100.0)), 3))
+        elif kind == "cache_pit":
+            r = max(6, int(11 * zoom))
+            pygame.draw.circle(screen, (124, 128, 118), (sx, sy), r)
+            pygame.draw.circle(screen, (48, 38, 28), (sx, sy), max(3, int(7 * zoom)))
+            if st.get("storage"):
+                pygame.draw.circle(screen, (232, 198, 104), (sx, sy), max(2, int(3 * zoom)))
+        elif kind == "marker":
+            s_r = max(3, int(6 * zoom))
+            pygame.draw.circle(screen, (138, 144, 134), (sx, sy + int(3 * zoom)), s_r)
+            pygame.draw.line(screen, (118, 86, 54), (sx, sy + int(2 * zoom)), (sx, sy - int(11 * zoom)), max(2, int(3 * zoom)))
+            pygame.draw.rect(screen, (196, 168, 124), (sx - int(4 * zoom), sy - int(12 * zoom), max(4, int(12 * zoom)), max(3, int(6 * zoom))), border_radius=1)
 
 
 def _draw_atmosphere_overlay(screen: Any, env: dict[str, Any], now_ms: int) -> None:
@@ -852,6 +883,11 @@ def _draw_agent_overlay(
         p_surf = _get_ring_surface(pr, color, alpha, 2)
         screen.blit(p_surf, (ax - pr - 2, ay - int(r * 0.35) - pr - 2))
 
+    inv_dict = agent.get("inventory") or {}
+    if isinstance(inv_dict, dict) and inv_dict.get("torch", 0) > 0:
+        tg_r = max(12, int(1.6 * TILE_SIZE * zoom))
+        screen.blit(_get_circle_surface(tg_r, (255, 196, 88, 36), (255, 224, 128, 64), 1), (ax - tg_r - 2, ay - tg_r - 2))
+
     body_col = color if agent.get("alive", True) else (120, 124, 122)
     pygame.draw.ellipse(screen, (0, 0, 0, 120), (ax - r, ay + int(r * 0.4), r * 2, max(4, int(r * 0.9))))
     pygame.draw.circle(screen, body_col, (ax, ay - int(r * 0.35)), r)
@@ -986,8 +1022,14 @@ def _draw_agent_panel(
         f"{agent.get('name', 'Agent')} · {env.get('clock', '')} · {env.get('season', '')} · "
         f"{env.get('weather', '')} · {env.get('temperature_c', 0):.1f}°C · {status_line}"
     )
+    inv = agent.get("inventory")
+    if isinstance(inv, dict) and inv:
+        inv_str = " ".join(f"{k}:{v}" for k, v in sorted(inv.items()))
+    else:
+        inv_str = f"wood:{agent.get('wood', 0)} stone:{agent.get('stone', 0)} seeds:{agent.get('seeds', 0)}"
     body_lines = [
-        f"model: {model}   pos: ({agent['x']}, {agent['y']})   wood:{agent.get('wood', 0)} stone:{agent.get('stone', 0)} seeds:{agent.get('seeds', 0)}",
+        f"model: {model}   pos: ({agent['x']}, {agent['y']})   cap:{agent.get('max_carry', 24)}",
+        *_wrap_text(f"inv: {inv_str}", max_chars=60)[:2],
         f"action: {clean_action}" + (f"   ({latency_ms:.0f} ms)" if latency_ms is not None else ""),
     ]
     if clean_say:
@@ -1385,6 +1427,8 @@ def launch_live_run_window(
                         say=decision.say,
                         target=decision.target,
                         item=decision.item,
+                        structure=decision.structure,
+                        note=decision.note,
                         memory=decision.memory,
                     )
                     actions_done += 1
@@ -1410,7 +1454,20 @@ def launch_live_run_window(
                     a_name = result.agent_after["name"]
                     if decision.say:
                         event_feed.append((a_col, f'{a_name}: "{decision.say}"'))
-                    if result.success and decision.action in ("give", "drop", "build_shelter", "build_fire", "plant"):
+                    if result.success and decision.action in (
+                        "give",
+                        "drop",
+                        "craft",
+                        "use",
+                        "build",
+                        "build_shelter",
+                        "build_fire",
+                        "dismantle",
+                        "repair",
+                        "plant",
+                        "stash",
+                        "take",
+                    ):
                         event_feed.append((a_col, f"{a_name} {result.outcome.replace('_', ' ')}"))
                     elif not result.agent_after.get("alive", True):
                         event_feed.append(((235, 96, 86), f"{a_name} died ({result.outcome})"))

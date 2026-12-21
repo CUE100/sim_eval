@@ -47,11 +47,11 @@ class SimulationEngineTests(unittest.TestCase):
         for ag in agents:
             self.assertEqual((ag.wood, ag.stone, ag.seeds), (0, 0, 0))
 
-        engine = SimulationEngine(world, agents)
+        engine = SimulationEngine(world, agents, compact_obs=False)
         obs = engine.build_observation("agent_1")
 
         self.assertNotIn("tick", obs)
-        self.assertEqual(obs["self"]["goal"], "Build a civilization with other agents.")
+        self.assertNotIn("goal", obs["self"])
         self.assertNotIn("metrics", obs)
         self.assertIn("environment", obs)
         self.assertIn("heard_messages", obs)
@@ -68,8 +68,15 @@ class SimulationEngineTests(unittest.TestCase):
                 "gather",
                 "drop",
                 "plant",
+                "craft",
+                "use",
+                "build",
                 "build_shelter",
                 "build_fire",
+                "dismantle",
+                "repair",
+                "stash",
+                "take",
                 "give",
             ],
         )
@@ -392,10 +399,10 @@ class SimulationEngineTests(unittest.TestCase):
 
         obs = engine.build_observation("a1")
         possible = obs["possible_actions"]
-        actions = {entry["action"] for entry in possible}
-        self.assertIn("build_shelter", actions)
-        self.assertIn("build_fire", actions)
-        self.assertIn("rest", actions)
+        build_structs = {entry["structure"] for entry in possible if entry["action"] == "build"}
+        self.assertIn("shelter", build_structs)
+        self.assertIn("campfire", build_structs)
+        self.assertIn("rest", {entry["action"] for entry in possible})
         give_opts = [e for e in possible if e["action"] == "give"]
         self.assertIn({"action": "give", "target": "Agent-2", "item": "wood"}, give_opts)
         self.assertIn({"action": "give", "target": "Agent-2", "item": "stone"}, give_opts)

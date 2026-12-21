@@ -9,9 +9,11 @@ from typing import Any
 from city_eval.sim.agent import DEFAULT_GOAL, AgentState, SimulationEngine, find_spawn_positions
 from city_eval.sim.analyzer import analyze_run, format_report
 from city_eval.sim.baselines import GreedySurvivalPolicy, RandomPolicy
+from city_eval.sim.bench import format_benchmark_csv, format_benchmark_markdown, run_benchmark
 from city_eval.sim.gemini_policy import AVAILABLE_MODELS, DEFAULT_MODEL, GeminiPolicy, build_world_reference
 from city_eval.sim.logger import TrajectoryLogger
 from city_eval.world.generator import generate_world
+from city_eval.world.scenarios import SCENARIOS, build_scenario_world
 from city_eval.world.types import WorldConfig
 
 
@@ -25,9 +27,10 @@ def build_parser() -> argparse.ArgumentParser:
     view_cmd.add_argument("--height", type=int, default=192)
 
     run_cmd = subparsers.add_parser("run")
+    run_cmd.add_argument("--scenario", choices=tuple(SCENARIOS.keys()), default="balanced")
     run_cmd.add_argument("--seed", type=int, default=42)
-    run_cmd.add_argument("--width", type=int, default=256)
-    run_cmd.add_argument("--height", type=int, default=192)
+    run_cmd.add_argument("--width", type=int, default=None)
+    run_cmd.add_argument("--height", type=int, default=None)
     run_cmd.add_argument("--agents", type=int, default=4)
     run_cmd.add_argument("--policy", choices=("gemini", "random", "greedy"), default="gemini")
     run_cmd.add_argument("--min-interval", type=float, default=2.0)
@@ -39,6 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--no-other-inventory", action="store_true")
     run_cmd.add_argument("--no-legend", action="store_true")
     run_cmd.add_argument("--no-say", action="store_true")
+    run_cmd.add_argument("--verbose-obs", action="store_true")
     run_cmd.add_argument("--log-prompts", action="store_true")
     run_cmd.add_argument("--full-world-header", action="store_true")
     run_cmd.add_argument("--max-actions", type=int, default=100, help="Max actions (0 = unlimited).")
@@ -46,6 +50,16 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--model", type=str, default=DEFAULT_MODEL)
     run_cmd.add_argument("--headless", action="store_true")
     run_cmd.add_argument("--out", type=Path, default=None)
+
+    bench_cmd = subparsers.add_parser("bench")
+    bench_cmd.add_argument("--scenario", choices=tuple(SCENARIOS.keys()), default="balanced")
+    bench_cmd.add_argument("--seeds", type=int, nargs="+", default=[42, 7])
+    bench_cmd.add_argument("--policies", nargs="+", choices=("random", "greedy", "gemini"), default=["random", "greedy"])
+    bench_cmd.add_argument("--agents", type=int, default=2)
+    bench_cmd.add_argument("--max-actions", type=int, default=60)
+    bench_cmd.add_argument("--model", type=str, default=DEFAULT_MODEL)
+    bench_cmd.add_argument("--goal", type=str, default="")
+    bench_cmd.add_argument("--format", choices=("md", "csv", "json"), default="md")
 
     subparsers.add_parser("models")
 
@@ -101,15 +115,39 @@ def main(argv: list[str] | None = None) -> int:
                 print(format_report(st))
         return 0
 
+    if args.command == "bench":
+        rows = run_benchmark(
+            scenario=args.scenario,
+            seeds=args.seeds,
+            policies=args.policies,
+            agents=args.agents,
+            max_actions=args.max_actions,
+            model=args.model,
+            goal=args.goal,
+        )
+        if args.format == "csv":
+            print(format_benchmark_csv(rows), end="")
+        elif args.format == "json":
+            print(json.dumps(rows, indent=2))
+        else:
+            print(format_benchmark_markdown(rows))
+        return 0
+
     if args.command == "run":
-        cfg = WorldConfig(width=args.width, height=args.height, seed=args.seed)
-        world = generate_world(cfg)
-        spawns = find_spawn_positions(world, count=max(1, args.agents))
+        world, spawns = build_scenario_world(
+            args.scenario,
+            seed=args.seed,
+            width=args.width,
+            height=args.height,
+            agents=max(1, args.agents),
+        )
+        cfg = world.config
         goal = "" if args.no_goal else args.goal
         include_possible = not args.no_possible_actions
         include_other_inv = not args.no_other_inventory
         include_legend = not args.no_legend
         allow_say = not args.no_say
+        compact_obs = not args.verbose_obs
 
         agents = [
             AgentState(agent_id=f"agent_{i + 1}", name=f"Agent-{i + 1}", x=sx, y=sy, goal=goal)
@@ -122,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
             include_other_inventory=include_other_inv,
             include_legend=include_legend,
             allow_say=allow_say,
+            compact_obs=compact_obs,
         )
         think_lvl = None if args.thinking.strip().upper() in ("OFF", "NONE", "") else args.thinking.strip().upper()
         policies: dict[str, Any] = {}
@@ -148,6 +187,7 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
         experiment_config = {
+            "scenario": args.scenario,
             "policy": args.policy,
             "model": model_label,
             "temperature": args.temperature,
@@ -160,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
             "include_other_inventory": include_other_inv,
             "include_legend": include_legend,
             "allow_say": allow_say,
+            "compact_obs": compact_obs,
             "log_prompts": args.log_prompts,
         }
         log_path = args.out or _default_log_path(cfg.seed)
@@ -211,6 +252,8 @@ def main(argv: list[str] | None = None) -> int:
                         say=decision.say,
                         target=decision.target,
                         item=decision.item,
+                        structure=decision.structure,
+                        note=decision.note,
                         memory=decision.memory,
                     )
                     actions_done += 1

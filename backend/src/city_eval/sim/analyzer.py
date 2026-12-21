@@ -25,6 +25,7 @@ def analyze_run(path: Path) -> dict[str, Any]:
     thinking_downgrades = 0
     says = 0
     alone_says = 0
+    alone_suppressed = 0
     deaths = 0
     prompt_tokens = 0
     output_tokens = 0
@@ -52,6 +53,8 @@ def analyze_run(path: Path) -> dict[str, Any]:
             says += 1
             if not obs.get("nearby_agents") and not obs.get("heard_messages"):
                 alone_says += 1
+        if "say_suppressed_alone" in str(res.get("outcome", "")):
+            alone_suppressed += 1
         if not (res.get("agent_after") or {}).get("alive", True):
             deaths += 1
         deaths += len(res.get("passive_deaths") or [])
@@ -82,6 +85,7 @@ def analyze_run(path: Path) -> dict[str, Any]:
         "speech_count": says,
         "alone_speech_count": alone_says,
         "alone_speech_rate": round(alone_says / says, 4) if says else 0.0,
+        "alone_speech_suppressed": alone_suppressed,
         "deaths": deaths,
         "actions": dict(actions.most_common()),
         "succeeded": dict(succeeded.most_common()),
@@ -102,7 +106,7 @@ def format_report(stats: dict[str, Any]) -> str:
         f"Run: {stats['file']} ({stats['file_size_bytes'] / 1024:.1f} KB, schema={stats['schema_version']}, status={stats['status']})",
         f"  seed={stats['seed']} | events={stats['events']} | models={stats['models']}",
         f"  success_rate={stats['success_rate']:.1%} | parse_failures={stats['parse_failures']} | thinking_downgrades={stats['thinking_downgrades']} | deaths={stats['deaths']}",
-        f"  speech={stats['speech_count']} (alone={stats['alone_speech_count']}, {stats['alone_speech_rate']:.1%})",
+        f"  speech={stats['speech_count']} (alone={stats['alone_speech_count']}, {stats['alone_speech_rate']:.1%}, suppressed={stats['alone_speech_suppressed']})",
         f"  tokens: prompt={stats['prompt_tokens_total']} (avg {stats['prompt_tokens_avg']}) | output={stats['output_tokens_total']} | thoughts={stats['thoughts_tokens_total']} | est_cost=${stats['estimated_cost_usd']:.5f}",
         f"  latency: p50={stats['latency_ms_p50']:.0f}ms | p95={stats['latency_ms_p95']:.0f}ms",
         f"  actions: {stats['actions']}",

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Any
 
+from city_eval import ENV_VERSION
 from city_eval.sim.agent import AgentState, StepResult
 from city_eval.sim.gemini_policy import PolicyDecision, estimate_cost_usd
 from city_eval.world.types import WorldState
@@ -90,7 +91,8 @@ class TrajectoryLogger:
             }
         self._header = {
             "type": "run_header",
-            "schema_version": "0.3.0",
+            "schema_version": "1.0.0",
+            "env_version": ENV_VERSION,
             "created_at_utc": datetime.now(timezone.utc).isoformat(),
             "git_sha": get_git_sha(),
             "model": model,
