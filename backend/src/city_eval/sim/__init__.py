@@ -11,6 +11,7 @@ from city_eval.sim.agent import (
 )
 from city_eval.sim.analyzer import analyze_run, format_report
 from city_eval.sim.baselines import AgentPolicy, GreedySurvivalPolicy, RandomPolicy
+from city_eval.sim.cognition import AgentMemory
 from city_eval.sim.gemini_policy import GeminiPolicy, PolicyDecision, build_world_reference, estimate_cost_usd
 from city_eval.sim.logger import TrajectoryLogger, load_trajectory, load_trajectory_full
 

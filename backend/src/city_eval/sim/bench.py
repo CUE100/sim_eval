@@ -8,6 +8,7 @@ from typing import Any
 from city_eval import ENV_VERSION
 from city_eval.sim.agent import AgentState, SimulationEngine
 from city_eval.sim.baselines import GreedySurvivalPolicy, RandomPolicy
+from city_eval.sim.cognition import AgentMemory
 from city_eval.sim.gemini_policy import DEFAULT_MODEL, GeminiPolicy, estimate_cost_usd
 from city_eval.world.scenarios import build_scenario_world
 
@@ -54,6 +55,7 @@ def run_benchmark(
                         thinking_level=thinking_level,
                         include_possible_actions=include_possible_actions,
                         allow_say=allow_say,
+                        cognition=AgentMemory(),
                     )
                 else:
                     raise ValueError(f"Unknown policy '{pol_name}'")

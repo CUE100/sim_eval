@@ -10,6 +10,7 @@ from city_eval.sim.agent import DEFAULT_GOAL, AgentState, SimulationEngine, find
 from city_eval.sim.analyzer import analyze_run, format_report
 from city_eval.sim.baselines import GreedySurvivalPolicy, RandomPolicy
 from city_eval.sim.bench import format_benchmark_csv, format_benchmark_markdown, run_benchmark
+from city_eval.sim.cognition import AgentMemory
 from city_eval.sim.gemini_policy import AVAILABLE_MODELS, DEFAULT_MODEL, GeminiPolicy, build_world_reference
 from city_eval.sim.logger import TrajectoryLogger
 from city_eval.world.generator import generate_world
@@ -42,6 +43,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--no-other-inventory", action="store_true")
     run_cmd.add_argument("--no-legend", action="store_true")
     run_cmd.add_argument("--no-say", action="store_true")
+    run_cmd.add_argument("--no-cognition", action="store_true")
+    run_cmd.add_argument("--reflect-every", type=int, default=8)
     run_cmd.add_argument("--verbose-obs", action="store_true")
     run_cmd.add_argument("--log-prompts", action="store_true")
     run_cmd.add_argument("--full-world-header", action="store_true")
@@ -147,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         include_other_inv = not args.no_other_inventory
         include_legend = not args.no_legend
         allow_say = not args.no_say
+        use_cognition = not args.no_cognition
         compact_obs = not args.verbose_obs
 
         agents = [
@@ -170,6 +174,7 @@ def main(argv: list[str] | None = None) -> int:
             elif args.policy == "greedy":
                 policies[ag.agent_id] = GreedySurvivalPolicy(seed=cfg.seed + i * 101)
             else:
+                cog = AgentMemory(reflect_every=max(1, args.reflect_every)) if use_cognition else None
                 policies[ag.agent_id] = GeminiPolicy(
                     model=args.model,
                     temperature=args.temperature,
@@ -178,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
                     include_possible_actions=include_possible,
                     allow_say=allow_say,
                     log_prompts=args.log_prompts,
+                    cognition=cog,
                 )
 
         model_label = policies[agents[0].agent_id].model
@@ -200,6 +206,8 @@ def main(argv: list[str] | None = None) -> int:
             "include_other_inventory": include_other_inv,
             "include_legend": include_legend,
             "allow_say": allow_say,
+            "use_cognition": use_cognition,
+            "reflect_every": args.reflect_every,
             "compact_obs": compact_obs,
             "log_prompts": args.log_prompts,
         }
@@ -261,12 +269,13 @@ def main(argv: list[str] | None = None) -> int:
                     logger.write_step(obs, decision, result)
                     env = result.environment
                     say_str = f' | say="{decision.say}"' if decision.say else ""
+                    plan_str = f" | plan={decision.plan}" if decision.plan else ""
                     dir_str = f"({decision.dir})" if decision.dir else ""
                     print(
                         f"[{result.clock} | {env['season']}/{env['weather']} {env['temperature_c']:4.1f}C] "
                         f"{ag.name:7s} {decision.action + dir_str:18s} | HP={ag.health:5.1f} F={ag.food:5.1f} "
                         f"W={ag.water:5.1f} E={ag.energy:5.1f} (w{ag.wood}/s{ag.stone}/sd{ag.seeds}) | "
-                        f"{result.outcome}{say_str} | {decision.latency_ms:5.0f}ms | {decision.reasoning}"
+                        f"{result.outcome}{say_str}{plan_str} | {decision.latency_ms:5.0f}ms | {decision.reasoning}"
                     )
             except KeyboardInterrupt:
                 logger.set_status("interrupted")

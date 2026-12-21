@@ -504,6 +504,7 @@ def reconstruct_replay_state(
                 "outcome": res.get("outcome", ""),
                 "reasoning": dec.get("reasoning", ""),
                 "say": dec.get("say", res.get("say", "")),
+                "plan": dec.get("plan", ""),
                 "latency": dec.get("latency_ms"),
                 "model": dec.get("model", model),
             }
@@ -1008,6 +1009,7 @@ def _draw_agent_panel(
     reasoning: str,
     say: str = "",
     latency_ms: float | None = None,
+    plan: str = "",
     accent: tuple[int, int, int] = (144, 220, 156),
 ) -> None:
     import pygame
@@ -1034,6 +1036,9 @@ def _draw_agent_panel(
     ]
     if clean_say:
         body_lines.extend(_wrap_text(f'say: "{clean_say}"', max_chars=60)[:2])
+    clean_plan = " ".join(str(plan).split())
+    if clean_plan:
+        body_lines.extend(_wrap_text(f"plan: {clean_plan}", max_chars=60)[:1])
     body_lines.extend(_wrap_text(f"outcome: {clean_outcome}", max_chars=60)[:2])
     if clean_mem:
         body_lines.extend(_wrap_text(f"memory: {clean_mem}", max_chars=60)[:2])
@@ -1447,6 +1452,7 @@ def launch_live_run_window(
                         "outcome": result.outcome,
                         "reasoning": decision.reasoning,
                         "say": decision.say,
+                        "plan": decision.plan,
                         "latency": decision.latency_ms,
                     }
                     trails[aid].append((result.agent_after["x"], result.agent_after["y"]))
@@ -1728,6 +1734,7 @@ def launch_live_run_window(
                 outcome=f_info["outcome"],
                 reasoning=f_info["reasoning"],
                 say=f_info["say"],
+                plan=f_info.get("plan", ""),
                 latency_ms=f_info["latency"],
                 accent=_agent_color(f_idx),
             )
@@ -1946,6 +1953,7 @@ def launch_replay_window(log_path: Path) -> None:
             outcome=f_info["outcome"],
             reasoning=f_info["reasoning"],
             say=f_info["say"],
+            plan=f_info.get("plan", ""),
             latency_ms=f_info["latency"],
             accent=_agent_color(f_idx),
         )

@@ -18,6 +18,7 @@ from city_eval.sim.agent import (
     HEARING_RADIUS,
     ActionType,
 )
+from city_eval.sim.cognition import AgentMemory
 from city_eval.world.registry import WorldRegistry, load_registry
 
 DEFAULT_MODEL = "gemini-3.5-flash"
@@ -139,6 +140,10 @@ class PolicyDecision:
     dir: str = ""
     structure: str = ""
     note: str = ""
+    plan: str = ""
+    social_notes: str = ""
+    reflection: str = ""
+    cognition_snapshot: dict[str, Any] | None = None
     thoughts_tokens: int | None = None
     finish_reason: str | None = None
     thinking_level_effective: str | None = None
@@ -159,6 +164,9 @@ class PolicyDecision:
             "item": self.item,
             "structure": self.structure,
             "note": self.note,
+            "plan": self.plan,
+            "social_notes": self.social_notes,
+            "reflection": self.reflection,
             "latency_ms": round(self.latency_ms, 1),
             "prompt_tokens": self.prompt_tokens,
             "output_tokens": self.output_tokens,
@@ -171,6 +179,8 @@ class PolicyDecision:
             "raw_text": self.raw_text,
             "error": self.error,
         }
+        if self.cognition_snapshot is not None:
+            payload["cognition"] = self.cognition_snapshot
         if self.request_payload is not None:
             payload["request_payload"] = self.request_payload
         return payload
@@ -232,8 +242,10 @@ def build_world_reference(
         "  * stash / take (`item`; shared cache_pit)\n"
         f"  * give (`target`, `item`; 1 item within {GIVE_RADIUS} tiles)\n"
         f"{speech_line}\n"
-        "- Private memory: `memory` persists into your next turn.\n"
-        "Respond in JSON with `reasoning`, `memory`, `action`, and when applicable `dir`, `item`, `structure`, `note`, `target`, `say`."
+        "- Private memory & cognition: `memory` persists into your next turn. When `cognition` is present, "
+        "use `known_places`, `last_seen_agents`, and `relevant_episodes` to plan purposefully, and update `plan` "
+        "(multi-step intention), `social_notes` (observations/promises about others), and `reflection` (when `reflect_now` is true).\n"
+        "Respond in JSON with `reasoning`, `memory`, `action`, and when applicable `plan`, `social_notes`, `reflection`, `dir`, `item`, `structure`, `note`, `target`, `say`."
     )
 
 
@@ -255,6 +267,7 @@ class GeminiPolicy:
         include_possible_actions: bool = True,
         allow_say: bool = True,
         log_prompts: bool = False,
+        cognition: AgentMemory | None = None,
     ) -> None:
         self.model = model
         self.api_key = api_key or load_api_key()
@@ -267,6 +280,7 @@ class GeminiPolicy:
         self.include_possible_actions = include_possible_actions
         self.allow_say = allow_say
         self.log_prompts = log_prompts
+        self.cognition = cognition
         self.system_prompt = build_world_reference(
             include_possible_actions=include_possible_actions,
             allow_say=allow_say,
@@ -288,6 +302,16 @@ class GeminiPolicy:
         return self.model
 
     def commit_turn(self, observation: dict[str, Any], decision: PolicyDecision, outcome: str | None = None) -> None:
+        if self.cognition is not None:
+            self.cognition.record_turn(
+                observation,
+                action=decision.action,
+                outcome=outcome or "ok",
+                plan=decision.plan,
+                social_notes=decision.social_notes,
+                reflection=decision.reflection,
+                say=decision.say,
+            )
         user_payload = json.dumps(observation, separators=(",", ":"))
         self.history.append({"role": "user", "parts": [{"text": user_payload}]})
         model_text = decision.raw_text or json.dumps(
@@ -365,6 +389,11 @@ class GeminiPolicy:
             "note": {"type": "STRING"},
         }
         required = ["reasoning", "memory", "action"]
+        if self.cognition is not None:
+            props["plan"] = {"type": "STRING"}
+            props["social_notes"] = {"type": "STRING"}
+            if self.cognition.should_reflect():
+                props["reflection"] = {"type": "STRING"}
         if can_speak:
             props["say"] = {"type": "STRING"}
             required.append("say")
@@ -389,8 +418,11 @@ class GeminiPolicy:
                 self.past_summaries[:archived_count]
             )
 
+        obs_for_model = observation
+        if self.cognition is not None:
+            obs_for_model = {**observation, "cognition": self.cognition.to_observation_block(observation)}
         contents = list(self.history) + [
-            {"role": "user", "parts": [{"text": json.dumps(observation, separators=(",", ":"))}]}
+            {"role": "user", "parts": [{"text": json.dumps(obs_for_model, separators=(",", ":"))}]}
         ]
         return {
             "systemInstruction": {"parts": [{"text": system_text}]},
@@ -449,6 +481,9 @@ class GeminiPolicy:
             if structure and structure not in _VALID_STRUCTURES:
                 structure = ""
             note = str(parsed.get("note", "")).strip()[:160]
+            plan = str(parsed.get("plan", "")).strip()[:180] if self.cognition is not None else ""
+            social_notes = str(parsed.get("social_notes", "")).strip()[:200] if self.cognition is not None else ""
+            reflection = str(parsed.get("reflection", "")).strip()[:220] if self.cognition is not None else ""
             say = str(parsed.get("say", "")).strip() if self._can_speak_now(observation) else ""
             return PolicyDecision(
                 model=model_name,
@@ -456,6 +491,10 @@ class GeminiPolicy:
                 dir=direction,
                 structure=structure,
                 note=note,
+                plan=plan,
+                social_notes=social_notes,
+                reflection=reflection,
+                cognition_snapshot=self.cognition.to_log_dict() if self.cognition is not None else None,
                 reasoning=str(parsed.get("reasoning", "")).strip(),
                 say=say,
                 memory=str(parsed.get("memory", "")).strip(),
@@ -508,6 +547,8 @@ class GeminiPolicy:
         interrupt_event: Any | None = None,
     ) -> PolicyDecision:
         self._pace_request(interrupt_event, cancel_check)
+        if self.cognition is not None:
+            self.cognition.observe(observation)
         t0 = time.perf_counter()
         raw_payload: dict[str, Any] | None = None
         last_err: Exception | None = None

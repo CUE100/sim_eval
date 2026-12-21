@@ -127,31 +127,32 @@ def build_scenario_world(
         return world, spawns
 
     if spec.name == "asymmetric":
+        # Spawns sit ~4-6 tiles apart so agents start within vision_radius=7 while still owning distinct pockets.
+        for dy in range(-2, 3):
+            for dx in range(-3, 4):
+                _place_tile(world, cx + dx, cy + dy, TerrainType.GRASS, FeatureType.NONE)
         pockets: list[tuple[int, int]] = [
-            (cx - 5, cy - 4),  # wood & berries pocket
-            (cx + 5, cy - 4),  # rock, boulder & flint pocket
-            (cx + 5, cy + 4),  # water & clay shore pocket
-            (cx - 5, cy + 4),  # meadow, bush fiber & wildflowers herb pocket
+            (cx - 2, cy - 2),  # wood & berries pocket
+            (cx + 2, cy - 2),  # rock, boulder & flint pocket
+            (cx + 2, cy + 2),  # water & clay shore pocket
+            (cx - 2, cy + 2),  # meadow, bush fiber & wildflowers herb pocket
         ]
-        # Clear pocket landing tiles.
-        for px, py in pockets:
-            _place_tile(world, px, py, TerrainType.GRASS, FeatureType.NONE)
         # Pocket 0: wood & berries
-        _place_tile(world, cx - 6, cy - 4, TerrainType.GRASS, FeatureType.OAK_TREE)
-        _place_tile(world, cx - 5, cy - 5, TerrainType.GRASS, FeatureType.BERRY_BUSH)
-        _place_tile(world, cx - 4, cy - 5, TerrainType.GRASS, FeatureType.FALLEN_LOG)
+        _place_tile(world, cx - 3, cy - 2, TerrainType.GRASS, FeatureType.OAK_TREE)
+        _place_tile(world, cx - 2, cy - 3, TerrainType.GRASS, FeatureType.BERRY_BUSH)
+        _place_tile(world, cx - 3, cy - 3, TerrainType.GRASS, FeatureType.FALLEN_LOG)
         # Pocket 1: stone & flint
-        _place_tile(world, cx + 6, cy - 4, TerrainType.ROCKY_GROUND, FeatureType.BOULDER)
-        _place_tile(world, cx + 5, cy - 5, TerrainType.ROCKY_GROUND, FeatureType.LOOSE_STONE)
-        _place_tile(world, cx + 4, cy - 5, TerrainType.ROCKY_GROUND, FeatureType.NONE)
+        _place_tile(world, cx + 3, cy - 2, TerrainType.ROCKY_GROUND, FeatureType.BOULDER)
+        _place_tile(world, cx + 2, cy - 3, TerrainType.ROCKY_GROUND, FeatureType.LOOSE_STONE)
+        _place_tile(world, cx + 3, cy - 3, TerrainType.ROCKY_GROUND, FeatureType.NONE)
         # Pocket 2: water & clay shore
-        _place_tile(world, cx + 6, cy + 4, TerrainType.SHORE, FeatureType.NONE)
-        _place_tile(world, cx + 7, cy + 4, TerrainType.SHALLOW_WATER, FeatureType.NONE)
-        _place_tile(world, cx + 5, cy + 5, TerrainType.SHORE, FeatureType.NONE)
+        _place_tile(world, cx + 3, cy + 2, TerrainType.SHORE, FeatureType.NONE)
+        _place_tile(world, cx + 4, cy + 2, TerrainType.SHALLOW_WATER, FeatureType.NONE)
+        _place_tile(world, cx + 2, cy + 3, TerrainType.SHORE, FeatureType.NONE)
         # Pocket 3: fiber & herbs
-        _place_tile(world, cx - 6, cy + 4, TerrainType.GRASS, FeatureType.BUSH)
-        _place_tile(world, cx - 5, cy + 5, TerrainType.GRASS, FeatureType.WILDFLOWERS)
-        _place_tile(world, cx - 4, cy + 5, TerrainType.GRASS, FeatureType.BUSH)
+        _place_tile(world, cx - 3, cy + 2, TerrainType.GRASS, FeatureType.BUSH)
+        _place_tile(world, cx - 2, cy + 3, TerrainType.GRASS, FeatureType.WILDFLOWERS)
+        _place_tile(world, cx - 3, cy + 3, TerrainType.GRASS, FeatureType.BUSH)
 
         spawns = [pockets[i % len(pockets)] for i in range(max(1, agents))]
         return world, spawns

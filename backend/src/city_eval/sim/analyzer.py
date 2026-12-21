@@ -26,6 +26,11 @@ def analyze_run(path: Path) -> dict[str, Any]:
     says = 0
     alone_says = 0
     alone_suppressed = 0
+    agent_seen_turns = 0
+    plan_updates = 0
+    reflections = 0
+    social_notes_updates = 0
+    landmark_counts: list[int] = []
     deaths = 0
     prompt_tokens = 0
     output_tokens = 0
@@ -49,6 +54,17 @@ def analyze_run(path: Path) -> dict[str, Any]:
             succeeded[act] += 1
         else:
             failures[str(res.get("outcome") or "failed")] += 1
+        if obs.get("nearby_agents"):
+            agent_seen_turns += 1
+        if dec.get("plan"):
+            plan_updates += 1
+        if dec.get("reflection"):
+            reflections += 1
+        if dec.get("social_notes"):
+            social_notes_updates += 1
+        cog = dec.get("cognition")
+        if isinstance(cog, dict) and cog.get("landmark_count") is not None:
+            landmark_counts.append(int(cog["landmark_count"]))
         if dec.get("say"):
             says += 1
             if not obs.get("nearby_agents") and not obs.get("heard_messages"):
@@ -86,6 +102,11 @@ def analyze_run(path: Path) -> dict[str, Any]:
         "alone_speech_count": alone_says,
         "alone_speech_rate": round(alone_says / says, 4) if says else 0.0,
         "alone_speech_suppressed": alone_suppressed,
+        "agent_seen_turns": agent_seen_turns,
+        "plan_updates": plan_updates,
+        "reflections": reflections,
+        "social_notes_updates": social_notes_updates,
+        "landmarks_avg": round(sum(landmark_counts) / len(landmark_counts), 1) if landmark_counts else 0.0,
         "deaths": deaths,
         "actions": dict(actions.most_common()),
         "succeeded": dict(succeeded.most_common()),
@@ -106,7 +127,8 @@ def format_report(stats: dict[str, Any]) -> str:
         f"Run: {stats['file']} ({stats['file_size_bytes'] / 1024:.1f} KB, schema={stats['schema_version']}, status={stats['status']})",
         f"  seed={stats['seed']} | events={stats['events']} | models={stats['models']}",
         f"  success_rate={stats['success_rate']:.1%} | parse_failures={stats['parse_failures']} | thinking_downgrades={stats['thinking_downgrades']} | deaths={stats['deaths']}",
-        f"  speech={stats['speech_count']} (alone={stats['alone_speech_count']}, {stats['alone_speech_rate']:.1%}, suppressed={stats['alone_speech_suppressed']})",
+        f"  speech={stats['speech_count']} (alone={stats['alone_speech_count']}, {stats['alone_speech_rate']:.1%}, suppressed={stats['alone_speech_suppressed']}) | saw_other_agent_turns={stats['agent_seen_turns']}/{stats['events']}",
+        f"  cognition: plans={stats['plan_updates']} reflections={stats['reflections']} social_notes={stats['social_notes_updates']} avg_landmarks={stats['landmarks_avg']}",
         f"  tokens: prompt={stats['prompt_tokens_total']} (avg {stats['prompt_tokens_avg']}) | output={stats['output_tokens_total']} | thoughts={stats['thoughts_tokens_total']} | est_cost=${stats['estimated_cost_usd']:.5f}",
         f"  latency: p50={stats['latency_ms_p50']:.0f}ms | p95={stats['latency_ms_p95']:.0f}ms",
         f"  actions: {stats['actions']}",
