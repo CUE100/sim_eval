@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from city_eval.sim.web_server import create_dashboard_server
+from city_eval.sim.web_server import DashboardStateStore, create_dashboard_server
 
 
 class WebServerTests(unittest.TestCase):
@@ -149,6 +149,15 @@ class WebServerTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_dashboard_reads_gzip_log_still_being_written(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            runs_dir = Path(td)
+            with gzip.open(runs_dir / "live.jsonl.gz", "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "step", "agent_id": "agent_1"}) + "\n")
+                fh.flush()  # no end-of-stream marker until close
+                st = DashboardStateStore(runs_dir).get_state()
+            self.assertEqual(st["events_in_file"], 1)
 
 
 if __name__ == "__main__":
