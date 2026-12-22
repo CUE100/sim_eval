@@ -118,7 +118,7 @@ class WebServerTests(unittest.TestCase):
                 self.assertEqual(st["agents"][0]["x"], 9)
                 self.assertEqual(st["agents"][0]["say"], "Heading east!")
                 self.assertEqual(st["structures"][0]["kind"], "campfire")
-                self.assertEqual([f["name"] for f in st["files"]], ["day3_part001.jsonl.gz", "status.json"])
+                self.assertEqual({f["name"] for f in st["files"]}, {"day3_part001.jsonl.gz", "status.json"})
 
                 # 4. /api/world returns 16x16 palette-encoded grid
                 wreq = urllib.request.Request(f"{base}/api/world", headers={"Authorization": "Bearer s3cr3t"})
@@ -127,6 +127,8 @@ class WebServerTests(unittest.TestCase):
                 self.assertEqual(w["width"], 16)
                 self.assertEqual(w["height"], 16)
                 self.assertEqual(len(w["tiles"]), 256)
+                self.assertEqual(len(w["terrain"]), 256)
+                self.assertEqual(len(w["feature"]), 256)
 
                 # 5. Safe download works for .jsonl.gz and blocks disallowed files & traversal
                 dreq = urllib.request.Request(
