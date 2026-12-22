@@ -61,6 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--model", type=str, default=DEFAULT_MODEL)
     run_cmd.add_argument("--fallback-models", nargs="*", default=[])
     run_cmd.add_argument("--quota-sleep-s", type=float, default=0.0, help="Sleep seconds if all models hit daily quota (0 = fail fast).")
+    run_cmd.add_argument("--retry-wait-s", type=float, default=60.0, help="On any API/key failure, pause time & retry after N seconds (0 = fail fast).")
+    run_cmd.add_argument("--max-consecutive-failures", type=int, default=0, help="Stop cleanly after N consecutive failed turns (0 = keep retrying).")
     run_cmd.add_argument("--days-per-season", type=int, default=DAYS_PER_SEASON)
     run_cmd.add_argument("--start-season", choices=tuple(_SEASON_OFFSETS.keys()), default="spring")
     run_cmd.add_argument("--no-regrowth", action="store_true")
@@ -246,6 +248,8 @@ def main(argv: list[str] | None = None) -> int:
             "policy": args.policy,
             "model": model_label,
             "fallback_models": list(args.fallback_models or []),
+            "retry_wait_s": args.retry_wait_s,
+            "max_consecutive_failures": args.max_consecutive_failures,
             "temperature": args.temperature,
             "thinking_level": think_lvl,
             "min_interval_s": args.min_interval,
@@ -281,6 +285,7 @@ def main(argv: list[str] | None = None) -> int:
                 policies,
                 max_actions=args.max_actions,
                 max_budget_usd=args.max_budget_usd,
+                retry_wait_s=args.retry_wait_s,
                 log_path=log_path,
                 experiment_config=experiment_config,
                 system_prompt=system_prompt,
@@ -291,6 +296,10 @@ def main(argv: list[str] | None = None) -> int:
 
         last_error = ""
         final_status = "completed"
+        paused_total_s = 0.0
+        consecutive_failures = 0
+        retry_wait_s = max(0.0, float(args.retry_wait_s))
+        max_failures = max(0, int(args.max_consecutive_failures))
         with TrajectoryLogger(log_path, include_full_world=args.full_world_header, rotate_every=args.rotate_every) as logger:
             logger.write_header(
                 world,
@@ -304,7 +313,7 @@ def main(argv: list[str] | None = None) -> int:
                 while (engine.any_alive() or engine.respawn_on_death) and (
                     args.max_actions <= 0 or actions_done < args.max_actions
                 ):
-                    elapsed_h = (time.monotonic() - run_started_mono) / 3600.0
+                    elapsed_h = max(0.0, time.monotonic() - run_started_mono - paused_total_s) / 3600.0
                     if args.max_runtime_hours > 0.0 and elapsed_h >= args.max_runtime_hours:
                         final_status = "max_runtime_reached"
                         logger.set_status(final_status)
@@ -336,7 +345,69 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     policy = policies[aid]
                     obs = engine.build_observation(aid)
-                    decision = policy.decide(obs)
+                    while True:
+                        try:
+                            decision = policy.decide(obs)
+                            consecutive_failures = 0
+                            last_error = ""
+                            break
+                        except Exception as exc:
+                            if retry_wait_s <= 0.0:
+                                raise
+                            consecutive_failures += 1
+                            last_error = str(exc)
+                            total_cost = prior_cost_usd + logger.total_cost_usd
+                            if ckpt_path is not None:
+                                save_checkpoint(
+                                    ckpt_path,
+                                    engine,
+                                    policies,
+                                    scenario=scenario_name,
+                                    actions_done=actions_done,
+                                    turn_idx=turn_idx - 1,
+                                    total_cost_usd=total_cost,
+                                    experiment_config=experiment_config,
+                                )
+                            cur_e = engine.current_environment()
+                            if max_failures > 0 and consecutive_failures >= max_failures:
+                                final_status = "error"
+                                logger.set_status(final_status)
+                                stop_msg = (
+                                    f"Stopped cleanly after {consecutive_failures} consecutive API failures: "
+                                    f"{last_error[:200]}"
+                                )
+                                print(stop_msg)
+                                heartbeat.notify(stop_msg)
+                                raise
+                            heartbeat.write(
+                                status="paused_retry",
+                                actions_done=actions_done,
+                                alive_count=sum(1 for a in engine.agents.values() if a.alive),
+                                total_agents=len(engine.agent_order),
+                                generation=engine.generation_counter,
+                                world_clock=cur_e.clock,
+                                season=cur_e.season.value,
+                                weather=cur_e.weather.value,
+                                model=policy.model,
+                                est_cost_usd=total_cost,
+                                last_error=last_error,
+                            )
+                            if consecutive_failures == 1:
+                                heartbeat.notify(
+                                    f"city_eval paused (clock frozen at {cur_e.clock}), retrying every {retry_wait_s:.0f}s: {last_error[:180]}"
+                                )
+                            print(
+                                f"[PAUSED @ {cur_e.clock}] API/key error (failure #{consecutive_failures}): "
+                                f"{last_error[:180]} | sim time & runtime timer frozen; retrying in {retry_wait_s:.0f}s..."
+                            )
+                            pause_started = time.monotonic()
+                            try:
+                                time.sleep(retry_wait_s)
+                            finally:
+                                paused_total_s += max(0.0, time.monotonic() - pause_started)
+                            reload_fn = getattr(policy, "reload_api_key", None)
+                            if callable(reload_fn) and reload_fn():
+                                print("[PAUSED] Detected updated GEMINI_API_KEY in .env; retrying with new key.")
                     result = engine.step(
                         decision.action,
                         agent_id=aid,

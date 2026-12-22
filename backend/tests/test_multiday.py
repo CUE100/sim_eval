@@ -219,6 +219,151 @@ class MultiDayTests(unittest.TestCase):
         st_back_full = reconstruct_replay_state(world, init_agents, events, 12)
         self.assertEqual(st_back["agents_state"]["agent_2"]["y"], st_back_full["agents_state"]["agent_2"]["y"])
 
+    def test_reload_api_key_picks_up_updated_env(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env_file = Path(td) / ".env"
+            env_file.write_text("GEMINI_API_KEY=old_key\n", encoding="utf-8")
+            pol = GeminiPolicy(api_key="old_key", min_interval_s=0.0)
+            self.assertFalse(pol.reload_api_key(env_file))
+            env_file.write_text("GEMINI_API_KEY=new_key_123\n", encoding="utf-8")
+            self.assertTrue(pol.reload_api_key(env_file))
+            self.assertEqual(pol.api_key, "new_key_123")
+
+    def test_cli_pauses_retries_and_freezes_time_on_api_failure(self) -> None:
+        from city_eval.cli import main as cli_main
+        from city_eval.sim.gemini_policy import PolicyDecision
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            out_log = td_p / "run.jsonl"
+            ckpt = td_p / "run.ckpt.json"
+            status_f = td_p / "status.json"
+            calls: list[str] = []
+            reloaded: list[bool] = []
+            fake_clock = [100.0]
+
+            class _FlakyPolicy:
+                def __init__(self) -> None:
+                    self.model = "mock-flaky"
+
+                def reload_api_key(self) -> bool:
+                    reloaded.append(True)
+                    return True
+
+                def decide(self, obs: dict) -> PolicyDecision:
+                    calls.append(obs["environment"]["clock"])
+                    if len(calls) == 1:
+                        raise RuntimeError("HTTP 401 API key expired")
+                    return PolicyDecision(
+                        model=self.model,
+                        action="rest",
+                        reasoning="ok",
+                        say="",
+                        memory="",
+                        target="",
+                        item="",
+                        latency_ms=1.0,
+                        prompt_tokens=1,
+                        output_tokens=1,
+                        parse_ok=True,
+                        raw_text='{"action":"rest","reasoning":"ok","memory":""}',
+                    )
+
+                def commit_turn(self, obs: dict, dec: PolicyDecision, outcome: str | None = None) -> None:
+                    pass
+
+            def _fake_sleep(secs: float) -> None:
+                # Simulate a full 60s wait; runtime timer must NOT advance!
+                fake_clock[0] += secs
+
+            with (
+                patch("city_eval.cli.GeminiPolicy", side_effect=lambda **kw: _FlakyPolicy()),
+                patch("city_eval.cli.time.sleep", side_effect=_fake_sleep),
+                patch("city_eval.cli.time.monotonic", side_effect=lambda: fake_clock[0]),
+            ):
+                rc = cli_main(
+                    [
+                        "run",
+                        "--scenario",
+                        "balanced",
+                        "--seed",
+                        "42",
+                        "--agents",
+                        "1",
+                        "--max-actions",
+                        "2",
+                        "--max-runtime-hours",
+                        "0.01",  # 36s active limit; a 60s paused retry must NOT trip it!
+                        "--retry-wait-s",
+                        "60",
+                        "--checkpoint",
+                        str(ckpt),
+                        "--status-file",
+                        str(status_f),
+                        "--out",
+                        str(out_log),
+                        "--headless",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(ckpt.exists())
+            self.assertEqual(len(calls), 3)
+            # Failed turn and its retry MUST see the exact same frozen in-game clock.
+            self.assertEqual(calls[0], calls[1])
+            self.assertNotEqual(calls[1], calls[2])
+            self.assertTrue(reloaded)
+            status_obj = json.loads(status_f.read_text(encoding="utf-8"))
+            self.assertEqual(status_obj["status"], "completed")
+            self.assertEqual(status_obj["actions_done"], 2)
+
+    def test_cli_stops_cleanly_at_max_consecutive_failures(self) -> None:
+        from city_eval.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            out_log = td_p / "fail.jsonl"
+            status_f = td_p / "status.json"
+
+            class _AlwaysFailPolicy:
+                model = "mock-dead"
+
+                def decide(self, obs: dict) -> None:
+                    raise RuntimeError("HTTP 403 invalid key")
+
+                def commit_turn(self, obs: dict, dec: object, outcome: str | None = None) -> None:
+                    pass
+
+            with (
+                patch("city_eval.cli.GeminiPolicy", side_effect=lambda **kw: _AlwaysFailPolicy()),
+                patch("city_eval.cli.time.sleep", return_value=None),
+            ):
+                with self.assertRaises(RuntimeError):
+                    cli_main(
+                        [
+                            "run",
+                            "--scenario",
+                            "balanced",
+                            "--seed",
+                            "42",
+                            "--agents",
+                            "1",
+                            "--max-actions",
+                            "2",
+                            "--retry-wait-s",
+                            "60",
+                            "--max-consecutive-failures",
+                            "2",
+                            "--status-file",
+                            str(status_f),
+                            "--out",
+                            str(out_log),
+                            "--headless",
+                        ]
+                    )
+            status_obj = json.loads(status_f.read_text(encoding="utf-8"))
+            self.assertEqual(status_obj["status"], "error")
+            self.assertEqual(status_obj["actions_done"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
