@@ -12,7 +12,6 @@ COPY scripts/start_server.sh ./scripts/start_server.sh
 
 RUN pip install --no-cache-dir "certifi>=2024.0" && chmod +x /app/scripts/start_server.sh && mkdir -p /app/runs
 
-VOLUME ["/app/runs"]
 EXPOSE 8080
 
 CMD ["/app/scripts/start_server.sh"]
