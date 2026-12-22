@@ -1348,6 +1348,7 @@ def launch_live_run_window(
     *,
     max_actions: int = 100,
     max_budget_usd: float = 0.0,
+    retry_wait_s: float = 60.0,
     log_path: Path,
     experiment_config: dict[str, Any] | None = None,
     system_prompt: str | None = None,
@@ -1425,6 +1426,7 @@ def launch_live_run_window(
     is_thinking = False
     paused = False
     has_error = False
+    next_retry_ms: int | None = None
     retry_banner: str | None = None
     think_start_ms = pygame.time.get_ticks()
     status_line = "LIVE"
@@ -1446,7 +1448,7 @@ def launch_live_run_window(
         return None
 
     def start_request_for(aid: str) -> None:
-        nonlocal active_gen, cur_interrupt, is_thinking, has_error, retry_banner, think_start_ms, thinking_aid
+        nonlocal active_gen, cur_interrupt, is_thinking, has_error, next_retry_ms, retry_banner, think_start_ms, thinking_aid
         if not can_continue() or stop_event.is_set() or not engine.get_agent(aid).alive:
             is_thinking = False
             thinking_aid = None
@@ -1464,6 +1466,7 @@ def launch_live_run_window(
         thinking_aid = aid
         is_thinking = True
         has_error = False
+        next_retry_ms = None
         retry_banner = None
         think_start_ms = pygame.time.get_ticks()
         last_info[aid]["outcome"] = f"querying {target_model}..."
@@ -1509,6 +1512,7 @@ def launch_live_run_window(
             f"city_eval — {len(agent_order)} Live Agents ({new_model}, {cfg.width}x{cfg.height}, seed {cfg.seed})"
         )
         if has_error and thinking_aid is not None:
+            next_retry_ms = None
             last_info[thinking_aid]["outcome"] = f"selected {new_model} — press [R] or click Retry"
         elif is_thinking and thinking_aid is not None and can_continue():
             start_request_for(thinking_aid)
@@ -1637,11 +1641,18 @@ def launch_live_run_window(
                             status_line = f"DONE ({log_path.name})"
                 elif msg["type"] == "error":
                     is_thinking = False
-                    retry_banner = None
                     has_error = True
-                    status_line = "PAUSED (API ERROR)"
+                    if retry_wait_s > 0.0 and not paused:
+                        next_retry_ms = pygame.time.get_ticks() + int(retry_wait_s * 1000)
+                        retry_banner = f"PAUSED (TIME FROZEN) — RETRY IN {retry_wait_s:.0f}s"
+                        status_line = f"PAUSED — RETRY IN {retry_wait_s:.0f}s"
+                        last_info[aid]["reasoning"] = "Sim clock frozen. Will auto-retry (or update .env key / press [R] now / [P] hold / [M] model)."
+                    else:
+                        next_retry_ms = None
+                        retry_banner = None
+                        status_line = "PAUSED (API ERROR)"
+                        last_info[aid]["reasoning"] = "Pick a model with [M], then press [R] or click Retry."
                     last_info[aid]["outcome"] = msg["error"]
-                    last_info[aid]["reasoning"] = "Pick a model with [M], then press [R] or click Retry."
 
             for event in pygame.event.get():
                 if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
@@ -1650,6 +1661,8 @@ def launch_live_run_window(
                     if event.key == pygame.K_p:
                         paused = not paused
                         if paused:
+                            next_retry_ms = None
+                            retry_banner = None
                             status_line = "PAUSED"
                         else:
                             status_line = "LIVE"
@@ -1691,6 +1704,8 @@ def launch_live_run_window(
                     elif pause_btn_rect.collidepoint(event.pos):
                         paused = not paused
                         if paused:
+                            next_retry_ms = None
+                            retry_banner = None
                             status_line = "PAUSED"
                         else:
                             status_line = "LIVE"
@@ -1755,6 +1770,18 @@ def launch_live_run_window(
                 cam_y += (target_y - cam_y) * 0.14
 
             now_ms = pygame.time.get_ticks()
+            if has_error and next_retry_ms is not None and not paused:
+                rem_s = (next_retry_ms - now_ms) / 1000.0
+                if rem_s <= 0.0:
+                    next_retry_ms = None
+                    retry_aid = thinking_aid or pick_next_alive_agent()
+                    if retry_aid is not None:
+                        reload_fn = getattr(policy_map[retry_aid], "reload_api_key", None)
+                        if callable(reload_fn):
+                            reload_fn()
+                        start_request_for(retry_aid)
+                else:
+                    retry_banner = f"PAUSED (TIME FROZEN) — RETRY IN {rem_s:.0f}s ([R]=now)"
             elapsed_think = (now_ms - think_start_ms) / 1000.0
             if retry_banner:
                 live_status = retry_banner

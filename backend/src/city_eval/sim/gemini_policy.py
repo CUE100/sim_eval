@@ -301,6 +301,17 @@ class GeminiPolicy:
         self.model = model
         return self.model
 
+    def reload_api_key(self, env_path: Path | None = None) -> bool:
+        """Reload GEMINI_API_KEY from .env/environment so a paused run recovers after key rotation."""
+        try:
+            new_key = load_api_key(env_path)
+        except RuntimeError:
+            return False
+        if new_key and new_key != self.api_key:
+            self.api_key = new_key
+            return True
+        return False
+
     def cycle_model(self, step: int = 1) -> str:
         models = list(AVAILABLE_MODELS)
         if self.model in models:
