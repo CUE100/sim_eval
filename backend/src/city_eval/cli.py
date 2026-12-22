@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,7 @@ from city_eval.sim.cognition import AgentMemory
 from city_eval.sim.gemini_policy import AVAILABLE_MODELS, DEFAULT_MODEL, GeminiPolicy, build_world_reference
 from city_eval.sim.heartbeat import HeartbeatWriter
 from city_eval.sim.logger import TrajectoryLogger
+from city_eval.sim.web_server import serve_dashboard
 from city_eval.world.climate import DAYS_PER_SEASON
 from city_eval.world.generator import generate_world
 from city_eval.world.scenarios import SCENARIOS, build_scenario_world
@@ -96,6 +98,13 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_cmd.add_argument("logs", type=Path, nargs="+")
     analyze_cmd.add_argument("--json", action="store_true")
 
+    serve_cmd = subparsers.add_parser("serve", help="Host a live visual web dashboard for headless runs.")
+    serve_cmd.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    serve_cmd.add_argument("--status-file", type=Path, default=None)
+    serve_cmd.add_argument("--host", type=str, default="0.0.0.0")
+    serve_cmd.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
+    serve_cmd.add_argument("--token", type=str, default=os.environ.get("DASHBOARD_TOKEN", ""))
+
     export_cmd = subparsers.add_parser("export")
     export_cmd.add_argument("--seed", type=int, default=42)
     export_cmd.add_argument("--width", type=int, default=256)
@@ -139,6 +148,16 @@ def main(argv: list[str] | None = None) -> int:
                 if idx:
                     print()
                 print(format_report(st))
+        return 0
+
+    if args.command == "serve":
+        serve_dashboard(
+            runs_dir=args.runs_dir,
+            status_file=args.status_file or (args.runs_dir / "status.json"),
+            host=args.host,
+            port=args.port,
+            auth_token=args.token,
+        )
         return 0
 
     if args.command == "bench":

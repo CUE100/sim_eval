@@ -16,6 +16,7 @@ from city_eval.sim.cognition import AgentMemory
 from city_eval.sim.gemini_policy import GeminiPolicy, PolicyDecision, build_world_reference, estimate_cost_usd
 from city_eval.sim.heartbeat import HeartbeatWriter
 from city_eval.sim.logger import TrajectoryLogger, load_trajectory, load_trajectory_full
+from city_eval.sim.web_server import create_dashboard_server, serve_dashboard
 
 __all__ = [
     "ActionType",
@@ -33,10 +34,12 @@ __all__ = [
     "TrajectoryLogger",
     "analyze_run",
     "build_world_reference",
+    "create_dashboard_server",
     "estimate_cost_usd",
     "find_spawn_position",
     "find_spawn_positions",
     "format_report",
     "load_trajectory",
     "load_trajectory_full",
+    "serve_dashboard",
 ]
