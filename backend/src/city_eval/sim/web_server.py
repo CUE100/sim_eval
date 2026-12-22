@@ -11,7 +11,7 @@ from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import IO, Any, Iterator
 
 from city_eval.world.generator import generate_world
 from city_eval.world.scenarios import SCENARIOS, build_scenario_world
@@ -152,6 +152,14 @@ def _build_world_from_header(header: dict[str, Any]) -> tuple[str, dict[str, Any
     return key, _encode_world_grid(world)
 
 
+def _iter_live_lines(fp: IO[str]) -> Iterator[str]:
+    """Yield lines from a log that may still be being written (no gzip end marker yet)."""
+    try:
+        yield from fp
+    except EOFError:
+        return
+
+
 class DashboardStateStore:
     """Thread-safe incremental cache over runs_dir logs and status.json."""
 
@@ -194,7 +202,7 @@ class DashboardStateStore:
         footer_status = ""
 
         with _open_read(log_path) as fp:
-            for raw in fp:
+            for raw in _iter_live_lines(fp):
                 line = raw.strip()
                 if not line:
                     continue
